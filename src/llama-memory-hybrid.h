@@ -41,7 +41,8 @@ public:
                             /* layer filters */
     const layer_filter_cb & filter_attn = nullptr,
     const layer_filter_cb & filter_recr = nullptr,
-                      int   offload_attn = -1);
+                      int   offload_attn = -1,
+    const layer_filter_cb & filter_attn_offload = nullptr);
 
     ~llama_memory_hybrid() = default;
 

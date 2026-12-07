@@ -3310,18 +3310,29 @@ llm_graph_cb llama_context::graph_get_cb() const {
             ggml_set_name(cur, name);
         }
 
-        // Pin sparse RAM-KV FlashAttention onto a single fast-PCIe GPU (default: first GPU / index 0)
-        // so gathered KV blocks never traverse a narrower secondary PCIe slot (e.g. x2/x4).
-        if (il != -1 && strcmp(name, "qsa_ram_fa") == 0) {
-            static const int fa_gpu_idx = []() {
+        // Pin sparse RAM-KV FlashAttention:
+        //   "auto" (or -2): pin prefill/non-LRU (`qsa_ram_fa`) to GPU 0 (PCIe x16), keep LRU decode (`qsa_ram_fa_lru`) on layer's local GPU
+        //   >= 0 (default 0): pin both prefill and decode to that GPU index
+        //   -1: never pin (use layer's local GPU for both)
+        const bool is_qsa_ram_fa     = il != -1 && strcmp(name, "qsa_ram_fa") == 0;
+        const bool is_qsa_ram_fa_lru = il != -1 && strcmp(name, "qsa_ram_fa_lru") == 0;
+        if (is_qsa_ram_fa || is_qsa_ram_fa_lru) {
+            static const int fa_gpu_mode = []() {
                 const char * env = std::getenv("LLAMA_QSA_RAM_KV_FA_GPU");
-                return (env && env[0] != '\0') ? std::atoi(env) : 0;
+                if (!env || env[0] == '\0') {
+                    return 0;
+                }
+                if (strcmp(env, "auto") == 0) {
+                    return -2;
+                }
+                return std::atoi(env);
             }();
-            if (fa_gpu_idx >= 0) {
+            const int target_gpu = (fa_gpu_mode == -2) ? (is_qsa_ram_fa_lru ? -1 : 0) : fa_gpu_mode;
+            if (target_gpu >= 0) {
                 int gpu_seen = 0;
                 for (const auto & backend : backends) {
                     if (ggml_backend_dev_type(ggml_backend_get_device(backend.get())) == GGML_BACKEND_DEVICE_TYPE_GPU) {
-                        if (gpu_seen == fa_gpu_idx && ggml_backend_supports_op(backend.get(), cur)) {
+                        if (gpu_seen == target_gpu && ggml_backend_supports_op(backend.get(), cur)) {
                             ggml_backend_sched_set_tensor_backend(sched.get(), cur, backend.get());
                             break;
                         }

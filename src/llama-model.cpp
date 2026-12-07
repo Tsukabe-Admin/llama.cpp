@@ -3529,6 +3529,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                         bool      qsa_ram_kv             = false;
                         uint32_t  qsa_ram_kv_max_u       = 65536;
                         uint32_t  qsa_ram_kv_cache_slots = 0;
+                        uint32_t  qsa_ram_kv_layers      = 0;
                         ggml_type qsa_idx_type           = GGML_TYPE_COUNT;
                         if (arch == LLM_ARCH_QWEN4EXP && params.ctx_type != LLAMA_CONTEXT_TYPE_MTP && filter_idx != nullptr) {
                             const char * env_idx_type = std::getenv("LLAMA_QSA_IDX_TYPE");
@@ -3569,9 +3570,16 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                                             qsa_ram_kv_cache_slots = (uint32_t) GGML_PAD(parsed, 256);
                                         }
                                     }
+                                    const char * env_ram_layers = std::getenv("LLAMA_QSA_RAM_KV_LAYERS");
+                                    if (env_ram_layers && env_ram_layers[0] != '\0') {
+                                        const unsigned long parsed = std::strtoul(env_ram_layers, nullptr, 10);
+                                        if (parsed > 0 && parsed < hparams.n_layer_all) {
+                                            qsa_ram_kv_layers = (uint32_t) parsed;
+                                        }
+                                    }
                                     if (!params.no_alloc) {
-                                        LLAMA_LOG_INFO("%s: LLAMA_QSA_RAM_KV enabled — keeping QSA attention KV in host RAM (max_u=%u, gpu_cache_slots=%u), indexer & recurrent state on GPU\n",
-                                                       __func__, qsa_ram_kv_max_u, qsa_ram_kv_cache_slots);
+                                        LLAMA_LOG_INFO("%s: LLAMA_QSA_RAM_KV enabled — keeping QSA attention KV in host RAM (layers=%u [0=all], max_u=%u, gpu_cache_slots=%u), indexer & recurrent state on GPU\n",
+                                                       __func__, qsa_ram_kv_layers, qsa_ram_kv_max_u, qsa_ram_kv_cache_slots);
                                     }
                                 } else if (!params.no_alloc) {
                                     LLAMA_LOG_WARN("%s: LLAMA_QSA_RAM_KV requested but requires flash_attn=on, offload_kqv=on, n_seq_max=1 (got fa=%d offload=%d n_seq_max=%u); using default GPU KV\n",
@@ -3604,7 +3612,8 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* ram_kv             */ qsa_ram_kv,
                             /* ram_kv_max_u       */ qsa_ram_kv_max_u,
                             /* type_idx           */ qsa_idx_type,
-                            /* ram_kv_cache_slots */ qsa_ram_kv_cache_slots);
+                            /* ram_kv_cache_slots */ qsa_ram_kv_cache_slots,
+                            /* ram_kv_layers      */ qsa_ram_kv_layers);
                     } else {
                         res = new llama_memory_hybrid(
                             /* model             */ *this,

@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cinttypes>
 #include <cstring>
 #include <vector>
@@ -1483,6 +1484,13 @@ static void qsa_ram_kv_gpu_cache_op(struct ggml_tensor * dst, int ith, int nth, 
     const int32_t  kv_cap  = (int32_t) k_src->ne[1];
     const int32_t  n_kv    = std::min<int32_t>(kv_cap, (int32_t) layer->parent->get_ram_kv_gpu_n_kv());
 
+    static const bool do_profile = []() {
+        const char * e = std::getenv("LLAMA_QSA_RAM_KV_PROFILE");
+        return e != nullptr && e[0] != '\0' && std::strcmp(e, "0") != 0;
+    }();
+    using clk = std::chrono::steady_clock;
+    const auto t0 = do_profile ? clk::now() : clk::time_point{};
+
     GGML_ASSERT(dst->type == GGML_TYPE_I32);
     GGML_ASSERT(n_rows > 0 && dst->ne[1] == 1);
     GGML_ASSERT(top_k->ne[1] == 1);
@@ -1610,6 +1618,7 @@ static void qsa_ram_kv_gpu_cache_op(struct ggml_tensor * dst, int ith, int nth, 
     out_rows[n_rows] = (int32_t) n_active;
 
     // Pass 3: coalesce adjacent target slots and upload only K+V misses in one batched GPU transfer
+    const auto t1 = do_profile ? clk::now() : clk::time_point{};
     const size_t row_bytes_k = k_src->nb[1];
     const size_t row_bytes_v = v_src->nb[1];
     GGML_ASSERT(row_bytes_k == layer->k->nb[2] && row_bytes_v == layer->v->nb[2]);
@@ -1668,6 +1677,8 @@ static void qsa_ram_kv_gpu_cache_op(struct ggml_tensor * dst, int ith, int nth, 
             i += run;
         }
 
+        const auto t2 = do_profile ? clk::now() : clk::time_point{};
+
         ggml_backend_tensor_set_n(
             reg_tensors.data(),
             stage.data(),
@@ -1676,7 +1687,17 @@ static void qsa_ram_kv_gpu_cache_op(struct ggml_tensor * dst, int ith, int nth, 
             reg_data_offsets.data(),
             reg_tensors.size());
 
-        layer->stat_bytes += total_k_bytes + total_v_bytes;
+        const auto t3 = do_profile ? clk::now() : clk::time_point{};
+
+        layer->stat_bytes   += total_k_bytes + total_v_bytes;
+        layer->stat_regions += reg_tensors.size();
+        if (do_profile) {
+            layer->stat_lru_us   += (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count();
+            layer->stat_stage_us += (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(t2 - t1).count();
+            layer->stat_dma_us   += (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(t3 - t2).count();
+        }
+    } else if (do_profile) {
+        layer->stat_lru_us += (uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(t1 - t0).count();
     }
 
     layer->stat_steps  += 1;
@@ -2005,7 +2026,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa_ram_kv(
             fa = fa->view_src;
         }
         if (fa && fa->op == GGML_OP_FLASH_ATTN_EXT) {
-            cb(fa, "qsa_ram_fa", il);
+            cb(fa, kv_rows_fa != nullptr ? "qsa_ram_fa_lru" : "qsa_ram_fa", il);
         }
     }
     cb(cur, "kqv_out", il);
@@ -2109,7 +2130,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
 
     // indexer reads the same block input as q/k/v; no cache or no ratio means dense
     const bool qsa    = inp_kpool != nullptr && hparams.dsv4_compress_ratios[il] > 0;
-    const bool ram_kv = qsa && mctx_hyb->is_ram_kv();
+    const bool ram_kv = qsa && mctx_hyb->is_layer_ram_kv(il);
 
     qsa_ram_plan ram_plan;
     ggml_tensor * sel_rows = nullptr;

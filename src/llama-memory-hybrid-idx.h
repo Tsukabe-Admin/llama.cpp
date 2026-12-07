@@ -44,7 +44,8 @@ public:
                      bool   ram_kv = false,
                  uint32_t   ram_kv_max_u = 65536,
                 ggml_type   type_idx = GGML_TYPE_COUNT,
-                 uint32_t   ram_kv_cache_slots = 0);
+                 uint32_t   ram_kv_cache_slots = 0,
+                 uint32_t   ram_kv_layers = 0);
 
     // Defined out of line because kpool_layout is incomplete here.
     ~llama_memory_hybrid_idx();
@@ -83,7 +84,10 @@ public:
 
     llama_kv_cache * get_mem_idx() const;   // nullptr when the model carries no indexer
 
-    bool     is_ram_kv()        const { return ram_kv; }
+    bool     is_ram_kv()              const { return ram_kv; }
+    bool     is_layer_ram_kv(int32_t il) const {
+        return ram_kv && il >= 0 && (size_t) il < ram_kv_layer_mask.size() && ram_kv_layer_mask[il] != 0;
+    }
     uint32_t get_ram_kv_max_u() const { return ram_kv_max_u; }
 
     struct qsa_gpu_kv_layer {
@@ -107,10 +111,14 @@ public:
 
         const llama_memory_hybrid_idx * parent = nullptr;
 
-        uint64_t stat_steps  = 0;
-        uint64_t stat_hits   = 0;
-        uint64_t stat_misses = 0;
-        uint64_t stat_bytes  = 0;
+        uint64_t stat_steps    = 0;
+        uint64_t stat_hits     = 0;
+        uint64_t stat_misses   = 0;
+        uint64_t stat_bytes    = 0;
+        uint64_t stat_lru_us   = 0;
+        uint64_t stat_stage_us = 0;
+        uint64_t stat_dma_us   = 0;
+        uint64_t stat_regions  = 0;
 
         void init_lru(uint32_t slots, uint32_t cap);
         void reset_lru();
@@ -185,6 +193,7 @@ private:
     const bool     ram_kv             = false;
     const uint32_t ram_kv_max_u       = 65536;
     const uint32_t ram_kv_cache_slots = 0;
+    std::vector<uint8_t> ram_kv_layer_mask;
 
     llama_memory_bufs gpu_kv_bufs;
     ggml_tensor *     gpu_prefill_k = nullptr; // shared [n_embd_head_k, n_head_kv, ram_kv_max_u, 1] on FA GPU
@@ -251,6 +260,7 @@ public:
     const llama_kv_cache_context * get_idx() const;
 
     bool     is_ram_kv()              const { return mem != nullptr && mem->is_ram_kv(); }
+    bool     is_layer_ram_kv(int32_t il) const { return mem != nullptr && mem->is_layer_ram_kv(il); }
     uint32_t get_ram_kv_max_u()       const { return mem != nullptr ? mem->get_ram_kv_max_u() : 65536; }
     bool     has_ram_kv_gpu_cache()   const { return mem != nullptr && mem->has_ram_kv_gpu_cache(); }
     uint32_t get_ram_kv_cache_slots() const { return mem != nullptr ? mem->get_ram_kv_cache_slots() : 0; }

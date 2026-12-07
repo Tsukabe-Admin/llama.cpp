@@ -31,7 +31,8 @@ llama_memory_hybrid::llama_memory_hybrid(
                             /* layer filters */
     const layer_filter_cb & filter_attn,
     const layer_filter_cb & filter_recr,
-                      int   offload_attn) :
+                      int   offload_attn,
+    const layer_filter_cb & filter_attn_offload) :
     hparams(model.hparams),
     mem_attn(new llama_kv_cache(
         model,
@@ -40,7 +41,7 @@ llama_memory_hybrid::llama_memory_hybrid(
         type_k,
         type_v,
         v_trans,
-        offload_attn < 0 ? offload : (offload_attn != 0),
+        filter_attn_offload != nullptr ? offload : (offload_attn < 0 ? offload : (offload_attn != 0)),
         unified,
         kv_size,
         n_seq_max,
@@ -54,7 +55,8 @@ llama_memory_hybrid::llama_memory_hybrid(
         nullptr,
         "",
         false,
-        offload && (offload_attn == 0)
+        offload && (offload_attn == 0 || filter_attn_offload != nullptr),
+        filter_attn_offload
     )),
     mem_recr(new llama_memory_recurrent(
         model,

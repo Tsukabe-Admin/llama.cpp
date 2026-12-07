@@ -118,7 +118,9 @@ public:
         // lightning indexer keys are rotated with the indexer RoPE parameters
                        bool   is_indexer = false,
         // keep tiny Hadamard rotation matrices on the layer GPU even when the KV cache sits in host RAM
-                       bool   offload_rot = false);
+                       bool   offload_rot = false,
+        // optional per-layer override for GPU offload (true = GPU, false = CPU); null means all layers use `offload`
+        const layer_filter_cb & filter_offload = nullptr);
 
     ~llama_kv_cache() = default;
 
