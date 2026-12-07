@@ -225,7 +225,21 @@ llama_kv_cache::llama_kv_cache(
 
         LLAMA_LOG_DEBUG("%s: layer %3d: dev = %s\n", __func__, il, dev_name);
 
-        ggml_context * ctx = ctx_for_buft(buft);
+        const bool use_page_aligned_ram = !no_alloc && offload_rot && !offload_layer;
+
+        ggml_context_ptr layer_ctx_owned;
+        ggml_context * ctx = nullptr;
+        if (use_page_aligned_ram) {
+            ggml_init_params params = {
+                /*.mem_size   =*/ (2 + 2*n_stream + 8)*ggml_tensor_overhead(),
+                /*.mem_buffer =*/ nullptr,
+                /*.no_alloc   =*/ true,
+            };
+            layer_ctx_owned.reset(ggml_init(params));
+            ctx = layer_ctx_owned.get();
+        } else {
+            ctx = ctx_for_buft(buft);
+        }
         if (!ctx) {
             throw std::runtime_error("failed to create ggml context for kv cache");
         }
@@ -245,6 +259,53 @@ llama_kv_cache::llama_kv_cache(
         for (uint32_t s = 0; s < n_stream; ++s) {
             k_stream.push_back(has_k ? ggml_view_2d(ctx, k, n_embd_k_gqa, kv_size, k->nb[1], s*k->nb[2]) : nullptr);
             v_stream.push_back(has_v ? ggml_view_2d(ctx, v, n_embd_v_gqa, kv_size, v->nb[1], s*v->nb[2]) : nullptr);
+        }
+
+        if (use_page_aligned_ram) {
+            constexpr size_t page_align = 4096;
+            const size_t k_bytes = k ? ggml_nbytes(k) : 0;
+            const size_t v_bytes = v ? ggml_nbytes(v) : 0;
+            const size_t v_off   = GGML_PAD(k_bytes, page_align);
+            const size_t total   = std::max<size_t>(page_align, GGML_PAD(v_off + v_bytes, page_align));
+
+            void * raw_ptr = nullptr;
+#if defined(_WIN32)
+            raw_ptr = _aligned_malloc(total, page_align);
+#else
+            if (posix_memalign(&raw_ptr, page_align, total) != 0) {
+                raw_ptr = nullptr;
+            }
+#endif
+            if (!raw_ptr) {
+                throw std::runtime_error("failed to allocate page-aligned host RAM buffer for KV cache");
+            }
+            std::memset(raw_ptr, 0, total);
+#if defined(_WIN32)
+            host_ram_ptrs.emplace_back(raw_ptr, &_aligned_free);
+#else
+            host_ram_ptrs.emplace_back(raw_ptr, &std::free);
+#endif
+            ggml_backend_buffer_t buf = ggml_backend_cpu_buffer_from_ptr(raw_ptr, total);
+            if (!buf) {
+                throw std::runtime_error("failed to wrap page-aligned host RAM buffer for KV cache");
+            }
+            if (k) {
+                k->buffer = buf;
+                k->data   = raw_ptr;
+                for (uint32_t s = 0; s < n_stream; ++s) {
+                    k_stream[s]->buffer = buf;
+                    k_stream[s]->data   = (uint8_t *) raw_ptr + k_stream[s]->view_offs;
+                }
+            }
+            if (v) {
+                v->buffer = buf;
+                v->data   = (uint8_t *) raw_ptr + v_off;
+                for (uint32_t s = 0; s < n_stream; ++s) {
+                    v_stream[s]->buffer = buf;
+                    v_stream[s]->data   = (uint8_t *) raw_ptr + v_off + v_stream[s]->view_offs;
+                }
+            }
+            ctxs_bufs.bufs.emplace_back(std::move(layer_ctx_owned), ggml_backend_buffer_ptr(buf));
         }
 
         map_layer_ids[il] = layers.size();
@@ -1314,6 +1375,12 @@ ggml_tensor * llama_kv_cache::get_k_storage(int32_t il) const {
     const int32_t ikv = map_layer_ids.at(il);
 
     return layers[ikv].k;
+}
+
+ggml_tensor * llama_kv_cache::get_v_storage(int32_t il) const {
+    const int32_t ikv = map_layer_ids.at(il);
+
+    return layers[ikv].v;
 }
 
 const llama_kv_cells & llama_kv_cache::get_cells(llama_seq_id seq_id) const {

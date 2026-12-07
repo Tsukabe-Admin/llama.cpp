@@ -1099,6 +1099,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "DSV4_HC_PRE",
     "DSV4_HC_POST",
     "TOP_K_MASK",
+    "QSA_KV_CACHE",
 
     "UNARY",
 
@@ -1120,7 +1121,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SIGMOID_BACK",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1216,6 +1217,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "dsv4_hc_pre(x, weights)",
     "dsv4_hc_post(x, residual, post, comb)",
     "top_k_mask(mask, top_k, score, blocks, extra)",
+    "qsa_kv_cache(k_ram, v_ram, k_gpu, v_gpu, state, top_k, score, pool, tail, k_idxs)",
 
     "unary(x)",
 
@@ -1237,7 +1239,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sigmoid_back(x)",
 };
 
-static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
+static_assert(GGML_OP_COUNT == 102, "GGML_OP_COUNT != 102");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -6872,6 +6874,70 @@ struct ggml_tensor * ggml_top_k_mask(
     result->src[2] = score;
     result->src[3] = blocks;
     result->src[4] = extra;
+
+    return result;
+}
+
+// ggml_qsa_kv_cache
+
+struct ggml_tensor * ggml_qsa_kv_cache(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * k_ram,
+        struct ggml_tensor  * v_ram,
+        struct ggml_tensor  * k_gpu,
+        struct ggml_tensor  * v_gpu,
+        struct ggml_tensor  * lru_state,
+        struct ggml_tensor  * top_k,
+        struct ggml_tensor  * top_score,
+        struct ggml_tensor  * pool_idxs,
+        struct ggml_tensor  * tail_idxs,
+        struct ggml_tensor  * k_idxs,
+        int64_t               n_rows,
+        int64_t               max_rows,
+        int64_t               n_kv_sentinel) {
+    GGML_ASSERT(n_rows > 0 && max_rows >= n_rows);
+    GGML_ASSERT(k_ram->type == k_gpu->type && v_ram->type == v_gpu->type);
+    GGML_ASSERT(lru_state->type == GGML_TYPE_I32);
+    GGML_ASSERT(top_k->type == GGML_TYPE_I32);
+    GGML_ASSERT(top_score->type == GGML_TYPE_F32);
+    GGML_ASSERT(pool_idxs->type == GGML_TYPE_I32);
+    GGML_ASSERT(tail_idxs->type == GGML_TYPE_I32);
+    GGML_ASSERT(k_idxs->type == GGML_TYPE_I64);
+
+    struct ggml_tensor * result = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_rows + 1);
+
+    result->op     = GGML_OP_QSA_KV_CACHE;
+    result->src[0] = k_ram;
+    result->src[1] = v_ram;
+    result->src[2] = k_gpu;
+    result->src[3] = v_gpu;
+    result->src[4] = lru_state;
+    result->src[5] = top_k;
+    result->src[6] = top_score;
+    result->src[7] = pool_idxs;
+    result->src[8] = tail_idxs;
+    result->src[9] = k_idxs;
+
+    ggml_set_op_params_i32(result, 0, (int32_t) n_rows);
+    ggml_set_op_params_i32(result, 1, (int32_t) max_rows);
+    ggml_set_op_params_i32(result, 2, (int32_t) n_kv_sentinel);
+
+    return result;
+}
+
+struct ggml_tensor * ggml_qsa_kv_mask(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * plan_rows,
+        int64_t               n_rows) {
+    GGML_ASSERT(plan_rows->type == GGML_TYPE_I32);
+    GGML_ASSERT(n_rows > 0 && plan_rows->ne[0] >= n_rows + 1);
+
+    struct ggml_tensor * result = ggml_new_tensor_4d(ctx, GGML_TYPE_F16, n_rows, 1, 1, 1);
+
+    result->op     = GGML_OP_QSA_KV_CACHE;
+    result->src[0] = plan_rows;
+
+    ggml_set_op_params_i32(result, 0, (int32_t) n_rows);
 
     return result;
 }

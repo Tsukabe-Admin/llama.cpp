@@ -1,0 +1,56 @@
+#version 450
+
+// Parallel 128-bit (uvec4) miss copier for QSA host-RAM KV decode:
+// 2 warps (64 threads) per workgroup: lanes 0..31 copy K, lanes 32..63 copy V simultaneously
+// directly from host-imported system RAM buffers into VRAM LRU cache slots across all SMs.
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform parameter {
+    uint row_u4_k;
+    uint stride_u4_k;
+    uint row_u4_v;
+    uint stride_u4_v;
+    uint ram_k_off;
+    uint ram_v_off;
+    uint gpu_k_off;
+    uint gpu_v_off;
+    uint state_off;
+};
+
+layout(binding = 0, std430) readonly  buffer RamK     { uvec4 ram_k[]; };
+layout(binding = 1, std430) readonly  buffer RamV     { uvec4 ram_v[]; };
+layout(binding = 2, std430) writeonly buffer GpuK     { uvec4 gpu_k[]; };
+layout(binding = 3, std430) writeonly buffer GpuV     { uvec4 gpu_v[]; };
+layout(binding = 4, std430) readonly  buffer LruState { int   state[]; };
+
+void main() {
+    const uint n_miss = uint(state[state_off + 2u]);
+    if (n_miss == 0u) {
+        return;
+    }
+
+    const uint tid      = gl_LocalInvocationIndex;
+    const bool is_v     = tid >= 32u;
+    const uint lane     = is_v ? (tid - 32u) : tid;
+    const uint off_miss = state_off + 8u;
+
+    for (uint m = gl_WorkGroupID.x; m < n_miss; m += gl_NumWorkGroups.x) {
+        const uint src_kv   = uint(state[off_miss + 2u * m + 0u]);
+        const uint dst_slot = uint(state[off_miss + 2u * m + 1u]);
+
+        if (!is_v) {
+            const uint sk = ram_k_off + src_kv   * stride_u4_k;
+            const uint dk = gpu_k_off + dst_slot * stride_u4_k;
+            for (uint w = lane; w < row_u4_k; w += 32u) {
+                gpu_k[dk + w] = ram_k[sk + w];
+            }
+        } else {
+            const uint sv = ram_v_off + src_kv   * stride_u4_v;
+            const uint dv = gpu_v_off + dst_slot * stride_u4_v;
+            for (uint w = lane; w < row_u4_v; w += 32u) {
+                gpu_v[dv + w] = ram_v[sv + w];
+            }
+        }
+    }
+}

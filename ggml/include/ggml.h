@@ -415,6 +415,7 @@ extern "C" {
         GGML_OP_DSV4_HC_PRE,
         GGML_OP_DSV4_HC_POST,
         GGML_OP_TOP_K_MASK,
+        GGML_OP_QSA_KV_CACHE,
 
         GGML_OP_UNARY,
 
@@ -2597,6 +2598,30 @@ extern "C" {
             struct ggml_tensor  * score,
             struct ggml_tensor  * blocks,
             struct ggml_tensor  * extra);
+
+    // Zero-split GPU working-set KV cache update (decode n_tokens == 1) for host-imported QSA RAM-KV:
+    //   returns plan_rows [n_rows + 1] i32: [0..n_rows-1] = gpu cache slot indices, [n_rows] = n_active
+    GGML_API struct ggml_tensor * ggml_qsa_kv_cache(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * k_ram,
+            struct ggml_tensor  * v_ram,
+            struct ggml_tensor  * k_gpu,
+            struct ggml_tensor  * v_gpu,
+            struct ggml_tensor  * lru_state,
+            struct ggml_tensor  * top_k,
+            struct ggml_tensor  * top_score,
+            struct ggml_tensor  * pool_idxs,
+            struct ggml_tensor  * tail_idxs,
+            struct ggml_tensor  * k_idxs,
+            int64_t               n_rows,
+            int64_t               max_rows,
+            int64_t               n_kv_sentinel);
+
+    // Builds the F16 mask [n_rows, 1] from plan_rows [n_rows + 1] (0.0h for i < n_active, -inf otherwise)
+    GGML_API struct ggml_tensor * ggml_qsa_kv_mask(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * plan_rows,
+            int64_t               n_rows);
 
     // custom operators
 

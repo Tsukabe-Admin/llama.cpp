@@ -1,0 +1,237 @@
+#version 450
+
+#extension GL_KHR_memory_scope_semantics : enable
+
+// Zero-split deterministic GPU working-set cache planner for QSA host-RAM KV decode (n_tokens == 1).
+// Single workgroup (256 threads) — intentionally omits `coherent` on LruState so Turing/Ampere SM L1
+// caches serve slot_step / kv_to_slot lookups at L1 latency (cross-dispatch coherence is handled by
+// ggml_vk_sync_buffers between plan -> copy -> flash_attn).
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform parameter {
+    uint n_top_pool;
+    uint n_pool;
+    uint kpool;
+    uint n_tail;
+
+    uint n_rows;
+    uint max_rows;
+    uint n_slots;
+    uint kv_cap;
+    uint n_kv_sentinel;
+
+    uint top_k_off;
+    uint top_score_off;
+    uint pool_idxs_off;
+    uint tail_idxs_off;
+    uint k_idxs_off;
+    uint state_off;
+    uint dst_off;
+};
+
+layout(binding = 0, std430) readonly  buffer TopK     { int  top_k[];     };
+layout(binding = 1, std430) readonly  buffer TopScore { uint top_score[]; };
+layout(binding = 2, std430) readonly  buffer PoolIdxs { int  pool_idxs[]; };
+layout(binding = 3, std430) readonly  buffer TailIdxs { int  tail_idxs[]; };
+layout(binding = 4, std430) readonly  buffer KIdxs    { int  k_idxs[];    };
+layout(binding = 5, std430)           buffer LruState { int  state[];     };
+layout(binding = 6, std430) writeonly buffer Dst      { int  plan_rows[]; };
+
+shared int  s_kv[4096];
+shared uint s_miss_list[4096];
+shared uint s_scan[256];
+shared uint s_n_active;
+shared uint s_n_miss;
+shared uint s_step;
+
+// IEEE 754 F32 score > -inf (matches top_k_mask.comp)
+bool is_live(const uint s) {
+    return s != 0xFF800000u && (s & 0x7FFFFFFFu) <= 0x7F800000u;
+}
+
+// Exclusive prefix sum over s_scan[0..255] in-place; returns total in s_scan[255] + original[255] via out param
+uint workgroup_exclusive_scan(const uint tid, const uint val) {
+    s_scan[tid] = val;
+    controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+    for (uint offset = 1u; offset < 256u; offset <<= 1u) {
+        const uint prev = (tid >= offset) ? s_scan[tid - offset] : 0u;
+        controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+        s_scan[tid] += prev;
+        controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+    }
+    return s_scan[tid] - val;
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+
+    const uint off_miss       = state_off + 8u;
+    const uint off_slot_kv    = off_miss + 2u * max_rows;
+    const uint off_slot_step  = off_slot_kv + n_slots;
+    const uint off_kv_to_slot = off_slot_step + n_slots;
+
+    // Step 0: advance step counter and invalidate newly written cell if previously cached
+    if (tid == 0u) {
+        const uint step = uint(state[state_off + 0u]) + 1u;
+        state[state_off + 0u] = int(step);
+        s_step = step;
+
+        const int new_kv = k_idxs[k_idxs_off];
+        if (new_kv >= 0 && uint(new_kv) < kv_cap) {
+            const int old_slot = state[off_kv_to_slot + uint(new_kv)];
+            if (old_slot >= 0 && uint(old_slot) < n_slots) {
+                state[off_kv_to_slot + uint(new_kv)]   = -1;
+                state[off_slot_kv    + uint(old_slot)] = -1;
+                state[off_slot_step  + uint(old_slot)] = 0;
+            }
+        }
+    }
+    controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup, gl_StorageSemanticsBuffer | gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+
+    const uint cur_step     = s_step;
+    const uint n_pool_elems = n_top_pool * kpool;
+    const uint n_sel        = min(n_pool_elems + n_tail, 4096u);
+
+    // Step 1: parallel deterministic candidate gather + 256-thread prefix-sum compaction (each thread owns a contiguous chunk)
+    const uint chunk = (n_sel + 255u) / 256u; // <= 16 (typically 9 for n_sel=2051)
+    const uint c_beg = tid * chunk;
+    const uint c_end = min(c_beg + chunk, n_sel);
+
+    int  local_kv[16];
+    uint local_cnt = 0u;
+    for (uint idx = c_beg; idx < c_end; ++idx) {
+        int kv = -1;
+        if (idx < n_pool_elems) {
+            const uint p_i = idx / kpool;
+            const uint m   = idx - p_i * kpool;
+            const int  p   = top_k[top_k_off + p_i];
+            const uint sc  = top_score[top_score_off + p_i];
+            if (p >= 0 && uint(p) < n_pool && is_live(sc)) {
+                const int c = pool_idxs[pool_idxs_off + uint(p) * kpool + m];
+                if (c >= 0 && uint(c) < n_kv_sentinel && uint(c) < kv_cap) {
+                    kv = c;
+                }
+            }
+        } else {
+            const int c = tail_idxs[tail_idxs_off + (idx - n_pool_elems)];
+            if (c >= 0 && uint(c) < n_kv_sentinel && uint(c) < kv_cap) {
+                kv = c;
+            }
+        }
+        if (kv >= 0) {
+            local_kv[local_cnt++] = kv;
+        }
+    }
+
+    const uint base_pos = workgroup_exclusive_scan(tid, local_cnt);
+    if (tid == 255u) {
+        s_n_active = min(base_pos + local_cnt, n_rows);
+    }
+    for (uint k = 0u; k < local_cnt; ++k) {
+        const uint pos = base_pos + k;
+        if (pos < n_rows) {
+            s_kv[pos] = local_kv[k];
+        }
+    }
+    controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup, gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+
+    const uint n_active = s_n_active;
+
+    // Step 2: parallel hit lookup + deterministic miss-list compaction via prefix sum
+    const uint a_chunk = (n_active + 255u) / 256u;
+    const uint a_beg   = tid * a_chunk;
+    const uint a_end   = min(a_beg + a_chunk, n_active);
+
+    uint local_miss[16];
+    uint local_mcnt = 0u;
+    for (uint i = a_beg; i < a_end; ++i) {
+        const int kv   = s_kv[i];
+        const int slot = state[off_kv_to_slot + uint(kv)];
+        if (slot >= 0 && uint(slot) < n_slots) {
+            state[off_slot_step + uint(slot)] = int(cur_step);
+            plan_rows[dst_off + i] = slot;
+        } else {
+            local_miss[local_mcnt++] = i;
+        }
+    }
+
+    const uint miss_base = workgroup_exclusive_scan(tid, local_mcnt);
+    if (tid == 255u) {
+        s_n_miss = miss_base + local_mcnt;
+    }
+    for (uint k = 0u; k < local_mcnt; ++k) {
+        s_miss_list[miss_base + k] = local_miss[k];
+    }
+    controlBarrier(gl_ScopeWorkgroup, gl_ScopeWorkgroup, gl_StorageSemanticsBuffer | gl_StorageSemanticsShared, gl_SemanticsAcquireRelease);
+
+    // Step 3: resolve ONLY the compacted misses deterministically in invocation 0 (second-chance clock eviction)
+    if (tid == 0u) {
+        uint hand = uint(state[state_off + 1u]);
+        if (hand >= n_slots) {
+            hand = 0u;
+        }
+        const uint n_miss    = s_n_miss;
+        const uint hot_floor = (cur_step > 1u) ? (cur_step - 1u) : 0u;
+        uint actual_miss = 0u;
+
+        for (uint m = 0u; m < n_miss; ++m) {
+            const uint i  = s_miss_list[m];
+            const int  kv = s_kv[i];
+
+            const int existing = state[off_kv_to_slot + uint(kv)];
+            if (existing >= 0 && uint(existing) < n_slots) {
+                state[off_slot_step + uint(existing)] = int(cur_step);
+                plan_rows[dst_off + i] = existing;
+                continue;
+            }
+
+            uint slot = hand;
+            uint scanned = 0u;
+            while (scanned < 2u * n_slots) {
+                const uint st = uint(state[off_slot_step + slot]);
+                if (st != cur_step) {
+                    if (st == 0u || st < hot_floor || scanned >= n_slots) {
+                        break;
+                    }
+                    state[off_slot_step + slot] = int(hot_floor - 1u);
+                }
+                slot++;
+                if (slot >= n_slots) {
+                    slot = 0u;
+                }
+                scanned++;
+            }
+            hand = slot + 1u;
+            if (hand >= n_slots) {
+                hand = 0u;
+            }
+
+            const int old_kv = state[off_slot_kv + slot];
+            if (old_kv >= 0 && uint(old_kv) < kv_cap && state[off_kv_to_slot + uint(old_kv)] == int(slot)) {
+                state[off_kv_to_slot + uint(old_kv)] = -1;
+            }
+            state[off_slot_kv    + slot]     = kv;
+            state[off_slot_step  + slot]     = int(cur_step);
+            state[off_kv_to_slot + uint(kv)] = int(slot);
+            plan_rows[dst_off + i]           = int(slot);
+
+            state[off_miss + 2u * actual_miss + 0u] = kv;
+            state[off_miss + 2u * actual_miss + 1u] = int(slot);
+            actual_miss++;
+        }
+
+        state[state_off + 1u] = int(hand);
+        state[state_off + 2u] = int(actual_miss);
+        state[state_off + 3u] = int(n_active);
+        state[state_off + 4u] = state[state_off + 4u] + 1;
+        state[state_off + 5u] = state[state_off + 5u] + int(n_active - actual_miss);
+        state[state_off + 6u] = state[state_off + 6u] + int(actual_miss);
+        plan_rows[dst_off + n_rows] = int(n_active);
+    }
+
+    // Step 4: zero-pad unused row slots to slot 0 (masked to -inf in qsa_kv_cache_mask.comp)
+    for (uint i = n_active + tid; i < n_rows; i += 256u) {
+        plan_rows[dst_off + i] = 0;
+    }
+}

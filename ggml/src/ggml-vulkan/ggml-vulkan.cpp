@@ -4387,6 +4387,9 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     const uint32_t top_k_mask_wg = std::min({256u, device->properties.limits.maxComputeWorkGroupInvocations, device->properties.limits.maxComputeWorkGroupSize[0]});
     ggml_vk_create_pipeline(device, device->pipeline_top_k_mask_f16, "top_k_mask_f16", top_k_mask_f16_len, top_k_mask_f16_data, "main", 6, sizeof(vk_op_top_k_mask_push_constants), {1, 1, 1}, {top_k_mask_wg}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_top_k_mask_f32, "top_k_mask_f32", top_k_mask_f32_len, top_k_mask_f32_data, "main", 6, sizeof(vk_op_top_k_mask_push_constants), {1, 1, 1}, {top_k_mask_wg}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_qsa_kv_cache_plan, "qsa_kv_cache_plan", qsa_kv_cache_plan_len, qsa_kv_cache_plan_data, "main", 7, sizeof(vk_op_qsa_kv_cache_plan_push_constants), {1, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_qsa_kv_cache_copy, "qsa_kv_cache_copy", qsa_kv_cache_copy_len, qsa_kv_cache_copy_data, "main", 5, sizeof(vk_op_qsa_kv_cache_copy_push_constants), {1, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_qsa_kv_cache_mask, "qsa_kv_cache_mask", qsa_kv_cache_mask_len, qsa_kv_cache_mask_data, "main", 2, sizeof(vk_op_qsa_kv_cache_mask_push_constants), {1, 1, 1}, {}, 1);
 
     for (auto &s : device->pipeline_solve_tri_f32) {
         const vk_solve_tri_pipeline_state &state = s.first;
@@ -8679,6 +8682,121 @@ void ggml_vk_top_k_mask(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_
 
     ggml_vk_dispatch_pipeline(ctx, subctx, pipeline, { m_buf, k_buf, s_buf, b_buf, e_buf, d_buf }, pc,
         { (uint32_t)dst->ne[1], (uint32_t)dst->ne[2], (uint32_t)dst->ne[3] });
+}
+
+void ggml_vk_qsa_kv_cache(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst) {
+    // Mode 1: compact F16 mask builder from plan_rows[n_rows] = n_active
+    if (dst->src[1] == nullptr) {
+        const ggml_tensor * plan_rows = dst->src[0];
+        vk_pipeline mask_pipe = ctx->device->pipeline_qsa_kv_cache_mask;
+        GGML_ASSERT(mask_pipe != nullptr);
+
+        ggml_pipeline_request_descriptor_sets(ctx, mask_pipe, 1);
+
+        const vk_subbuffer src_buf = ggml_vk_tensor_subbuffer(ctx, plan_rows, true);
+        const vk_subbuffer dst_buf = ggml_vk_tensor_subbuffer(ctx, dst,       true);
+        const uint32_t n_rows = (uint32_t) ggml_get_op_params_i32(dst, 0);
+
+        const vk_op_qsa_kv_cache_mask_push_constants pc = {
+            n_rows,
+            (uint32_t) (get_misalign_bytes(ctx, plan_rows) / sizeof(int32_t)),
+            (uint32_t) (get_misalign_bytes(ctx, dst)       / sizeof(uint16_t)),
+        };
+
+        ggml_vk_dispatch_pipeline(ctx, subctx, mask_pipe, { src_buf, dst_buf }, pc, { CEIL_DIV(n_rows, 256u), 1, 1 });
+        return;
+    }
+
+    // Mode 0: zero-split GPU LRU planner + parallel host-RAM -> VRAM miss copier
+    const ggml_tensor * k_ram     = dst->src[0];
+    const ggml_tensor * v_ram     = dst->src[1];
+    const ggml_tensor * k_gpu     = dst->src[2];
+    const ggml_tensor * v_gpu     = dst->src[3];
+    const ggml_tensor * lru_state = dst->src[4];
+    const ggml_tensor * top_k     = dst->src[5];
+    const ggml_tensor * top_score = dst->src[6];
+    const ggml_tensor * pool_idxs = dst->src[7];
+    const ggml_tensor * tail_idxs = dst->src[8];
+    const ggml_tensor * k_idxs    = dst->src[9];
+
+    vk_pipeline plan_pipe = ctx->device->pipeline_qsa_kv_cache_plan;
+    vk_pipeline copy_pipe = ctx->device->pipeline_qsa_kv_cache_copy;
+    GGML_ASSERT(plan_pipe != nullptr && copy_pipe != nullptr);
+
+    ggml_pipeline_request_descriptor_sets(ctx, plan_pipe, 1);
+    ggml_pipeline_request_descriptor_sets(ctx, copy_pipe, 1);
+
+    const vk_subbuffer top_k_buf     = ggml_vk_tensor_subbuffer(ctx, top_k,     true);
+    const vk_subbuffer top_score_buf = ggml_vk_tensor_subbuffer(ctx, top_score, true);
+    const vk_subbuffer pool_idxs_buf = ggml_vk_tensor_subbuffer(ctx, pool_idxs, true);
+    const vk_subbuffer tail_idxs_buf = ggml_vk_tensor_subbuffer(ctx, tail_idxs, true);
+    const vk_subbuffer k_idxs_buf    = ggml_vk_tensor_subbuffer(ctx, k_idxs,    true);
+    const vk_subbuffer state_buf     = ggml_vk_tensor_subbuffer(ctx, lru_state, true);
+    const vk_subbuffer dst_buf       = ggml_vk_tensor_subbuffer(ctx, dst,       true);
+
+    const vk_subbuffer ram_k_buf     = ggml_vk_tensor_subbuffer(ctx, k_ram,     true);
+    const vk_subbuffer ram_v_buf     = ggml_vk_tensor_subbuffer(ctx, v_ram,     true);
+    const vk_subbuffer gpu_k_buf     = ggml_vk_tensor_subbuffer(ctx, k_gpu,     true);
+    const vk_subbuffer gpu_v_buf     = ggml_vk_tensor_subbuffer(ctx, v_gpu,     true);
+
+    const uint32_t n_rows        = (uint32_t) ggml_get_op_params_i32(dst, 0);
+    const uint32_t max_rows      = (uint32_t) ggml_get_op_params_i32(dst, 1);
+    const uint32_t n_kv_sentinel = (uint32_t) ggml_get_op_params_i32(dst, 2);
+
+    const uint32_t ram_k_mis = get_misalign_bytes(ctx, k_ram);
+    const uint32_t ram_v_mis = get_misalign_bytes(ctx, v_ram);
+    const uint32_t gpu_k_mis = get_misalign_bytes(ctx, k_gpu);
+    const uint32_t gpu_v_mis = get_misalign_bytes(ctx, v_gpu);
+    GGML_ASSERT((ram_k_mis | ram_v_mis | gpu_k_mis | gpu_v_mis) % 16u == 0u);
+    GGML_ASSERT(k_ram->nb[1] == k_gpu->nb[2] && v_ram->nb[1] == v_gpu->nb[2]);
+    GGML_ASSERT(k_ram->nb[1] % 16u == 0u && v_ram->nb[1] % 16u == 0u);
+
+    const vk_op_qsa_kv_cache_plan_push_constants pc_plan = {
+        (uint32_t) top_k->ne[0],
+        (uint32_t) pool_idxs->ne[1],
+        (uint32_t) pool_idxs->ne[0],
+        (uint32_t) tail_idxs->ne[0],
+
+        n_rows,
+        max_rows,
+        (uint32_t) k_gpu->ne[2],
+        (uint32_t) k_ram->ne[1],
+        n_kv_sentinel,
+
+        (uint32_t) (get_misalign_bytes(ctx, top_k)     / sizeof(int32_t)),
+        (uint32_t) (get_misalign_bytes(ctx, top_score) / sizeof(uint32_t)),
+        (uint32_t) (get_misalign_bytes(ctx, pool_idxs) / sizeof(int32_t)),
+        (uint32_t) (get_misalign_bytes(ctx, tail_idxs) / sizeof(int32_t)),
+        (uint32_t) (get_misalign_bytes(ctx, k_idxs)    / sizeof(int32_t)),
+        (uint32_t) (get_misalign_bytes(ctx, lru_state) / sizeof(int32_t)),
+        (uint32_t) (get_misalign_bytes(ctx, dst)       / sizeof(int32_t)),
+    };
+
+    ggml_vk_dispatch_pipeline(ctx, subctx, plan_pipe,
+        { top_k_buf, top_score_buf, pool_idxs_buf, tail_idxs_buf, k_idxs_buf, state_buf, dst_buf },
+        pc_plan, { 1, 1, 1 });
+
+    // Barrier between planner (writes miss list in state) and parallel miss copier
+    ggml_vk_sync_buffers(ctx, subctx);
+
+    const vk_op_qsa_kv_cache_copy_push_constants pc_copy = {
+        (uint32_t) (k_ram->nb[1] / 16u),
+        (uint32_t) (k_ram->nb[1] / 16u),
+        (uint32_t) (v_ram->nb[1] / 16u),
+        (uint32_t) (v_ram->nb[1] / 16u),
+        (uint32_t) (ram_k_mis / 16u),
+        (uint32_t) (ram_v_mis / 16u),
+        (uint32_t) (gpu_k_mis / 16u),
+        (uint32_t) (gpu_v_mis / 16u),
+        (uint32_t) (get_misalign_bytes(ctx, lru_state) / sizeof(int32_t)),
+    };
+
+    ggml_vk_dispatch_pipeline(ctx, subctx, copy_pipe,
+        { ram_k_buf, ram_v_buf, gpu_k_buf, gpu_v_buf, state_buf },
+        pc_copy, { 64, 1, 1 });
+
+    // Ensure updates to persistent k_gpu / v_gpu buffers are visible to the immediately following FlashAttention
+    ggml_vk_sync_buffers(ctx, subctx);
 }
 
 void ggml_vk_mul_mat(ggml_backend_vk_context * ctx, vk_context& subctx, const struct ggml_cgraph * cgraph, int node_idx) {
@@ -14945,6 +15063,11 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
 
         break;
 
+    case GGML_OP_QSA_KV_CACHE:
+        ggml_vk_qsa_kv_cache(ctx, compute_ctx, node);
+
+        break;
+
     case GGML_OP_GATED_DELTA_NET:
         ggml_vk_gated_delta_net(ctx, compute_ctx, node);
 
@@ -18358,6 +18481,19 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                     }
                 }
                 return true;
+            }
+        case GGML_OP_QSA_KV_CACHE:
+            {
+                if (op->src[1] == nullptr) {
+                    return op->type == GGML_TYPE_F16 && op->src[0] != nullptr && op->src[0]->type == GGML_TYPE_I32;
+                }
+                const int32_t n_rows = ggml_get_op_params_i32(op, 0);
+                return op->type == GGML_TYPE_I32 &&
+                       n_rows > 0 && n_rows <= 4096 &&
+                       op->src[0]->nb[1] % 16 == 0 && op->src[1]->nb[1] % 16 == 0 &&
+                       op->src[0]->nb[1] == op->src[2]->nb[2] &&
+                       op->src[1]->nb[1] == op->src[3]->nb[2] &&
+                       op->src[2]->ne[2] >= n_rows;
             }
         case GGML_OP_GATED_DELTA_NET:
             {

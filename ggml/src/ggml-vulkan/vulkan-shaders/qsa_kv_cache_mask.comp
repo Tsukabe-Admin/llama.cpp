@@ -1,0 +1,26 @@
+#version 450
+
+#extension GL_EXT_shader_16bit_storage : require
+
+// Builds the compact F16 mask [n_rows, 1] for indirect kv_rows FlashAttention from plan_rows[n_rows] = n_active.
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(push_constant) uniform parameter {
+    uint n_rows;
+    uint src_off;
+    uint dst_off;
+};
+
+layout(binding = 0, std430) readonly  buffer PlanRows { int      plan_rows[]; };
+layout(binding = 1, std430) writeonly buffer MaskOut  { uint16_t mask_out[];  };
+
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    if (i >= n_rows) {
+        return;
+    }
+    const uint n_active = uint(plan_rows[src_off + n_rows]);
+    // 0x0000 = +0.0h, 0xFC00 = -inf in IEEE 754 F16
+    mask_out[dst_off + i] = (i < n_active) ? uint16_t(0u) : uint16_t(0xFC00u);
+}

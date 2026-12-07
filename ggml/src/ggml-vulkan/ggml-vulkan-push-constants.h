@@ -288,6 +288,45 @@ struct vk_op_top_k_mask_push_constants {
     uint32_t d_offset;
 };
 
+struct vk_op_qsa_kv_cache_plan_push_constants {
+    uint32_t n_top_pool;
+    uint32_t n_pool;
+    uint32_t kpool;
+    uint32_t n_tail;
+
+    uint32_t n_rows;
+    uint32_t max_rows;
+    uint32_t n_slots;
+    uint32_t kv_cap;
+    uint32_t n_kv_sentinel;
+
+    uint32_t top_k_off;
+    uint32_t top_score_off;
+    uint32_t pool_idxs_off;
+    uint32_t tail_idxs_off;
+    uint32_t k_idxs_off;
+    uint32_t state_off;
+    uint32_t dst_off;
+};
+
+struct vk_op_qsa_kv_cache_copy_push_constants {
+    uint32_t row_u32_k;
+    uint32_t stride_u32_k;
+    uint32_t row_u32_v;
+    uint32_t stride_u32_v;
+    uint32_t ram_k_off;
+    uint32_t ram_v_off;
+    uint32_t gpu_k_off;
+    uint32_t gpu_v_off;
+    uint32_t state_off;
+};
+
+struct vk_op_qsa_kv_cache_mask_push_constants {
+    uint32_t n_rows;
+    uint32_t src_off;
+    uint32_t dst_off;
+};
+
 struct vk_op_count_experts_push_constants {
     uint32_t ne00;
     uint32_t ne01;
