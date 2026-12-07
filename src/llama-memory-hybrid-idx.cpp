@@ -245,7 +245,8 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
             for (auto & layer : gpu_kv_layers) {
                 ggml_tensor * k_host = get_mem_attn()->get_k_storage(layer->il);
                 ggml_tensor * v_host = get_mem_attn()->get_v_storage(layer->il);
-                if (!k_host || !v_host || !k_host->buffer || k_host->buffer != v_host->buffer) {
+                if (!k_host || !v_host || !k_host->buffer || k_host->buffer != v_host->buffer ||
+                    (k_host->nb[1] % 16) != 0 || (v_host->nb[1] % 16) != 0) {
                     continue;
                 }
                 void * host_base = ggml_backend_buffer_get_base(k_host->buffer);
