@@ -1347,6 +1347,217 @@ static void qsa_ram_kv_mask_op(struct ggml_tensor * dst, int ith, int nth, void 
     }
 }
 
+static void qsa_ram_kv_gpu_cache_op(struct ggml_tensor * dst, int ith, int nth, void * userdata) {
+    GGML_UNUSED(nth);
+    if (ith != 0) {
+        return;
+    }
+
+    auto * layer = static_cast<llama_memory_hybrid_idx::qsa_gpu_kv_layer *>(userdata);
+    GGML_ASSERT(layer != nullptr && layer->parent != nullptr);
+
+    const ggml_tensor * k_src     = dst->src[0]; // [n_embd_k_gqa, kv_size, 1] in host RAM
+    const ggml_tensor * v_src     = dst->src[1]; // [n_embd_v_gqa, kv_size, 1] in host RAM
+    const ggml_tensor * top_k     = dst->src[2]; // I32 [n_top, 1]
+    const ggml_tensor * top_score = dst->src[3]; // F32 [1, n_top, 1]
+    const ggml_tensor * pool_idxs = dst->src[4]; // I32 [kpool, n_pool]
+    const ggml_tensor * tail_idxs = dst->src[5]; // I32 [n_extra, 1]
+    const ggml_tensor * k_idxs    = dst->src[6]; // I64 [1]
+
+    const uint32_t n_slots = layer->n_slots;
+    const int32_t  kv_cap  = (int32_t) k_src->ne[1];
+    const int32_t  n_kv    = std::min<int32_t>(kv_cap, (int32_t) layer->parent->get_ram_kv_gpu_n_kv());
+
+    GGML_ASSERT(dst->type == GGML_TYPE_F16);
+    GGML_ASSERT(dst->ne[0] == (int64_t) n_slots && dst->ne[1] == 1);
+    GGML_ASSERT(top_k->ne[1] == 1);
+
+    uint16_t * mask = (uint16_t *) dst->data;
+    for (uint32_t s = 0; s < n_slots; ++s) {
+        mask[s] = 0xFC00u; // F16 -INFINITY
+    }
+
+    if (layer->k == nullptr || layer->v == nullptr || layer->k->buffer == nullptr || layer->v->buffer == nullptr) {
+        return;
+    }
+
+    // Sync with memory-level invalidation counter in O(n_slots)
+    const uint64_t cur_gen = layer->parent->get_ram_kv_gpu_gen();
+    if (layer->synced_gen != cur_gen) {
+        layer->reset_lru();
+        layer->synced_gen = cur_gen;
+    }
+
+    // Belt-and-suspenders: always invalidate the single token cell written by this decode step
+    if (k_idxs != nullptr && k_idxs->data != nullptr && k_idxs->ne[0] >= 1) {
+        const int64_t new_cell = ((const int64_t *) k_idxs->data)[0];
+        if (new_cell >= 0 && new_cell < kv_cap) {
+            layer->invalidate_cell((int32_t) new_cell);
+        }
+    }
+
+    if (++layer->pin_gen == 0) {
+        std::fill(layer->slot_pin.begin(), layer->slot_pin.end(), 0u);
+        layer->pin_gen = 1;
+    }
+    const uint32_t pin_gen = layer->pin_gen;
+
+    auto is_score_live = [](uint32_t bits) -> bool {
+        return bits != 0xFF800000u && (bits & 0x7FFFFFFFu) <= 0x7F800000u;
+    };
+
+    const int64_t n_top   = top_k->ne[0];
+    const int64_t kpool   = pool_idxs->ne[0];
+    const int64_t n_pool  = pool_idxs->ne[1];
+    const int64_t n_extra = tail_idxs->ne[0];
+
+    const int32_t * tk_row   = (const int32_t *) top_k->data;
+    const uint8_t * ts_base  = (const uint8_t *) top_score->data;
+    const int32_t * tail_row = (const int32_t *) tail_idxs->data;
+
+    thread_local std::vector<int32_t> misses;
+    misses.clear();
+
+    uint64_t hits = 0;
+
+    auto visit_cell = [&](int32_t c) {
+        if (c < 0 || c >= n_kv) {
+            return;
+        }
+        const int32_t s = layer->cell_to_slot[c];
+        if (s >= 0) {
+            if (layer->slot_pin[s] != pin_gen) {
+                layer->slot_pin[s] = pin_gen;
+                mask[s] = 0x0000u; // F16 +0.0
+                layer->lru_move_tail(s);
+                ++hits;
+            }
+        } else if (s == -1) {
+            layer->cell_to_slot[c] = -2; // mark queued for miss upload
+            misses.push_back(c);
+        }
+    };
+
+    // Pass 1: pin all GPU-resident hits and collect deduplicated misses
+    for (int64_t i = 0; i < n_top; ++i) {
+        const int32_t p = tk_row[i];
+        uint32_t s_bits = 0;
+        std::memcpy(&s_bits, ts_base + (size_t) i * top_score->nb[1], sizeof(uint32_t));
+        if (p >= 0 && p < n_pool && is_score_live(s_bits)) {
+            const int32_t * p_row = (const int32_t *) ((const uint8_t *) pool_idxs->data + (size_t) p * pool_idxs->nb[1]);
+            for (int64_t k = 0; k < kpool; ++k) {
+                visit_cell(p_row[k]);
+            }
+        }
+    }
+    for (int64_t e = 0; e < n_extra; ++e) {
+        visit_cell(tail_row[e]);
+    }
+
+    // Pass 2: assign LRU victim slots (guaranteed unpinned since n_slots > n_sel)
+    struct upload_pair {
+        int32_t slot;
+        int32_t cell;
+        bool operator<(const upload_pair & o) const { return slot < o.slot; }
+    };
+    thread_local std::vector<upload_pair> uploads;
+    uploads.clear();
+    uploads.reserve(misses.size());
+
+    for (int32_t c : misses) {
+        int32_t s = layer->lru_head;
+        while (s >= 0 && layer->slot_pin[s] == pin_gen) {
+            s = layer->lru_next[s];
+        }
+        GGML_ASSERT(s >= 0 && "QSA GPU KV cache n_slots must exceed active sparse selection");
+
+        const int32_t old_c = layer->slot_to_cell[s];
+        if (old_c >= 0 && old_c < kv_cap) {
+            layer->cell_to_slot[old_c] = -1;
+        }
+        layer->slot_to_cell[s] = c;
+        layer->cell_to_slot[c] = s;
+        layer->slot_pin[s]     = pin_gen;
+        layer->lru_move_tail(s);
+        mask[s] = 0x0000u; // F16 +0.0
+        uploads.push_back({ s, c });
+    }
+
+    // Pass 3: coalesce adjacent target slots and upload only K+V misses in one batched GPU transfer
+    const size_t row_bytes_k = k_src->nb[1];
+    const size_t row_bytes_v = v_src->nb[1];
+    GGML_ASSERT(row_bytes_k == layer->k->nb[2] && row_bytes_v == layer->v->nb[2]);
+
+    if (!uploads.empty()) {
+        std::sort(uploads.begin(), uploads.end());
+
+        const size_t n_up = uploads.size();
+        const size_t total_k_bytes = n_up * row_bytes_k;
+        const size_t total_v_bytes = n_up * row_bytes_v;
+
+        thread_local std::vector<uint8_t>       stage;
+        thread_local std::vector<ggml_tensor *> reg_tensors;
+        thread_local std::vector<size_t>        reg_offsets;
+        thread_local std::vector<size_t>        reg_sizes;
+        thread_local std::vector<size_t>        reg_data_offsets;
+
+        stage.resize(total_k_bytes + total_v_bytes);
+        reg_tensors.clear();
+        reg_offsets.clear();
+        reg_sizes.clear();
+        reg_data_offsets.clear();
+
+        const uint8_t * k_base = (const uint8_t *) k_src->data;
+        const uint8_t * v_base = (const uint8_t *) v_src->data;
+        uint8_t * k_stage = stage.data();
+        uint8_t * v_stage = stage.data() + total_k_bytes;
+
+        for (size_t i = 0; i < n_up; ++i) {
+            if (i + 4 < n_up) {
+                const int32_t c_pf = uploads[i + 4].cell;
+                __builtin_prefetch(k_base + (size_t) c_pf * row_bytes_k, 0, 0);
+                __builtin_prefetch(v_base + (size_t) c_pf * row_bytes_v, 0, 0);
+            }
+            const int32_t c = uploads[i].cell;
+            std::memcpy(k_stage + i * row_bytes_k, k_base + (size_t) c * row_bytes_k, row_bytes_k);
+            std::memcpy(v_stage + i * row_bytes_v, v_base + (size_t) c * row_bytes_v, row_bytes_v);
+        }
+
+        // Coalesce contiguous target slot runs for K and V
+        for (size_t i = 0; i < n_up; ) {
+            size_t run = 1;
+            while (i + run < n_up && uploads[i + run].slot == uploads[i].slot + (int32_t) run) {
+                ++run;
+            }
+            reg_tensors.push_back(layer->k);
+            reg_offsets.push_back((size_t) uploads[i].slot * row_bytes_k);
+            reg_sizes.push_back(run * row_bytes_k);
+            reg_data_offsets.push_back(i * row_bytes_k);
+
+            reg_tensors.push_back(layer->v);
+            reg_offsets.push_back((size_t) uploads[i].slot * row_bytes_v);
+            reg_sizes.push_back(run * row_bytes_v);
+            reg_data_offsets.push_back(total_k_bytes + i * row_bytes_v);
+
+            i += run;
+        }
+
+        ggml_backend_tensor_set_n(
+            reg_tensors.data(),
+            stage.data(),
+            reg_offsets.data(),
+            reg_sizes.data(),
+            reg_data_offsets.data(),
+            reg_tensors.size());
+
+        layer->stat_bytes += total_k_bytes + total_v_bytes;
+    }
+
+    layer->stat_steps  += 1;
+    layer->stat_hits   += hits;
+    layer->stat_misses += uploads.size();
+}
+
 llama_model_qwen4exp::graph::qsa_ram_plan llama_model_qwen4exp::graph::build_qsa_sel_ram_kv(
         const llama_memory_hybrid_idx_context * mctx_hyb,
         llm_graph_input_kpool *                 inp_kpool,
@@ -1420,14 +1631,15 @@ llama_model_qwen4exp::graph::qsa_ram_plan llama_model_qwen4exp::graph::build_qsa
 }
 
 ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa_ram_kv(
-        llm_graph_input_attn_kv * inp,
-        llm_graph_input_kpool *   inp_kpool,
-        ggml_tensor *             q_cur,
-        ggml_tensor *             k_cur,
-        ggml_tensor *             v_cur,
-        const qsa_ram_plan &      ram_plan,
-        float                     kq_scale,
-        int                       il) {
+        llm_graph_input_attn_kv *               inp,
+        const llama_memory_hybrid_idx_context * mctx_hyb,
+        llm_graph_input_kpool *                 inp_kpool,
+        ggml_tensor *                           q_cur,
+        ggml_tensor *                           k_cur,
+        ggml_tensor *                           v_cur,
+        const qsa_ram_plan &                    ram_plan,
+        float                                   kq_scale,
+        int                                     il) {
     if (inp->self_k_rot[il]) {
         q_cur = llama_mul_mat_hadamard(ctx0, q_cur, inp->self_k_rot[il]);
         k_cur = llama_mul_mat_hadamard(ctx0, k_cur, inp->self_k_rot[il]);
@@ -1454,84 +1666,118 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa_ram_kv(
     const int64_t n_kv_heads    = k_cur->ne[1];
     const int64_t u_max         = ram_plan.u_max;
 
-    // Single uninterrupted CPU burst: store K/V -> plan unique rows -> gather K/V -> build compact mask
+    // Single uninterrupted CPU burst: store K/V -> update working-set GPU cache (decode) or gather K/V (prefill)
     ggml_tensor * k_cpy = mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il);
     ggml_tensor * v_cpy = mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il);
     ggml_build_forward_expand(gf, k_cpy);
     ggml_build_forward_expand(gf, v_cpy);
 
-    ggml_tensor * plan_args[4] = { ram_plan.top_k, ram_plan.top_score, inp_kpool->pool_idxs, inp_kpool->tail_idxs };
-    const uint64_t packed_u_nkv = ((uint64_t) (uint32_t) u_max << 32) | (uint64_t) (uint32_t) ram_plan.n_kv_raw;
-    ggml_tensor * plan = ggml_custom_4d(
-        ctx0,
-        GGML_TYPE_I32,
-        u_max + ram_plan.n_sel * n_tokens, 1, 1, 1,
-        plan_args, 4,
-        qsa_ram_kv_plan_op,
-        1,
-        (void *) (uintptr_t) packed_u_nkv);
-    cb(plan, "qsa_ram_plan", il);
+    auto * gpu_cache_layer = (n_tokens == 1 && ram_plan.n_kv_raw > 1024 && mctx_hyb != nullptr && mctx_hyb->has_ram_kv_gpu_cache())
+        ? mctx_hyb->get_ram_kv_gpu_layer(il)
+        : nullptr;
 
-    // Gather only the active sparse rows from host RAM (in native quantized KV format)
-    const int gather_tasks = u_max > 512 ? GGML_N_TASKS_MAX : 1;
-    ggml_tensor * k_compact = nullptr;
-    ggml_tensor * v_compact = nullptr;
-    if (k_cpy->type == v_cpy->type && n_embd_head_k == n_embd_head_v) {
-        ggml_tensor * kv_args[3] = { k_cpy, v_cpy, plan };
-        ggml_tensor * kv_compact = ggml_custom_4d(
+    ggml_tensor * k_fa    = nullptr;
+    ggml_tensor * v_fa    = nullptr;
+    ggml_tensor * mask_fa = nullptr;
+    int64_t       n_kv_hint = 0;
+
+    if (gpu_cache_layer != nullptr && gpu_cache_layer->k != nullptr && gpu_cache_layer->v != nullptr) {
+        const int64_t n_slots = (int64_t) gpu_cache_layer->n_slots;
+
+        ggml_tensor * cache_args[7] = {
+            k_cpy, v_cpy, ram_plan.top_k, ram_plan.top_score,
+            inp_kpool->pool_idxs, inp_kpool->tail_idxs, k_idxs,
+        };
+        mask_fa = ggml_custom_4d(
             ctx0,
-            k_cpy->type,
-            n_embd_head_k, n_kv_heads, u_max, 2,
-            kv_args, 3,
-            qsa_ram_kv_gather_pair_op,
-            gather_tasks,
-            nullptr);
-        cb(kv_compact, "qsa_ram_kv_compact", il);
+            GGML_TYPE_F16,
+            n_slots, 1, 1, 1,
+            cache_args, 7,
+            qsa_ram_kv_gpu_cache_op,
+            1,
+            (void *) gpu_cache_layer);
+        cb(mask_fa, "kq_mask_qsa_ram_cache", il);
 
-        k_compact = ggml_view_4d(ctx0, kv_compact,
-            n_embd_head_k, n_kv_heads, u_max, 1,
-            kv_compact->nb[1], kv_compact->nb[2], kv_compact->nb[3], 0);
-        v_compact = ggml_view_4d(ctx0, kv_compact,
-            n_embd_head_v, n_kv_heads, u_max, 1,
-            kv_compact->nb[1], kv_compact->nb[2], kv_compact->nb[3], kv_compact->nb[3]);
+        k_fa = ggml_view_4d(ctx0, gpu_cache_layer->k,
+            n_embd_head_k, n_kv_heads, n_slots, 1,
+            gpu_cache_layer->k->nb[1], gpu_cache_layer->k->nb[2], gpu_cache_layer->k->nb[3], 0);
+        v_fa = ggml_view_4d(ctx0, gpu_cache_layer->v,
+            n_embd_head_v, n_kv_heads, n_slots, 1,
+            gpu_cache_layer->v->nb[1], gpu_cache_layer->v->nb[2], gpu_cache_layer->v->nb[3], 0);
+        n_kv_hint = std::min<int64_t>(ram_plan.n_sel, n_slots);
     } else {
-        ggml_tensor * k_args[2] = { k_cpy, plan };
-        k_compact = ggml_custom_4d(
+        ggml_tensor * plan_args[4] = { ram_plan.top_k, ram_plan.top_score, inp_kpool->pool_idxs, inp_kpool->tail_idxs };
+        const uint64_t packed_u_nkv = ((uint64_t) (uint32_t) u_max << 32) | (uint64_t) (uint32_t) ram_plan.n_kv_raw;
+        ggml_tensor * plan = ggml_custom_4d(
             ctx0,
-            k_cpy->type,
-            n_embd_head_k, n_kv_heads, u_max, 1,
-            k_args, 2,
-            qsa_ram_kv_gather_op,
-            gather_tasks,
-            nullptr);
-        cb(k_compact, "qsa_ram_k_compact", il);
+            GGML_TYPE_I32,
+            u_max + ram_plan.n_sel * n_tokens, 1, 1, 1,
+            plan_args, 4,
+            qsa_ram_kv_plan_op,
+            1,
+            (void *) (uintptr_t) packed_u_nkv);
+        cb(plan, "qsa_ram_plan", il);
 
-        ggml_tensor * v_args[2] = { v_cpy, plan };
-        v_compact = ggml_custom_4d(
+        // Gather only the active sparse rows from host RAM (in native quantized KV format)
+        const int gather_tasks = u_max > 512 ? GGML_N_TASKS_MAX : 1;
+        if (k_cpy->type == v_cpy->type && n_embd_head_k == n_embd_head_v) {
+            ggml_tensor * kv_args[3] = { k_cpy, v_cpy, plan };
+            ggml_tensor * kv_compact = ggml_custom_4d(
+                ctx0,
+                k_cpy->type,
+                n_embd_head_k, n_kv_heads, u_max, 2,
+                kv_args, 3,
+                qsa_ram_kv_gather_pair_op,
+                gather_tasks,
+                nullptr);
+            cb(kv_compact, "qsa_ram_kv_compact", il);
+
+            k_fa = ggml_view_4d(ctx0, kv_compact,
+                n_embd_head_k, n_kv_heads, u_max, 1,
+                kv_compact->nb[1], kv_compact->nb[2], kv_compact->nb[3], 0);
+            v_fa = ggml_view_4d(ctx0, kv_compact,
+                n_embd_head_v, n_kv_heads, u_max, 1,
+                kv_compact->nb[1], kv_compact->nb[2], kv_compact->nb[3], kv_compact->nb[3]);
+        } else {
+            ggml_tensor * k_args[2] = { k_cpy, plan };
+            k_fa = ggml_custom_4d(
+                ctx0,
+                k_cpy->type,
+                n_embd_head_k, n_kv_heads, u_max, 1,
+                k_args, 2,
+                qsa_ram_kv_gather_op,
+                gather_tasks,
+                nullptr);
+            cb(k_fa, "qsa_ram_k_compact", il);
+
+            ggml_tensor * v_args[2] = { v_cpy, plan };
+            v_fa = ggml_custom_4d(
+                ctx0,
+                v_cpy->type,
+                n_embd_head_v, n_kv_heads, u_max, 1,
+                v_args, 2,
+                qsa_ram_kv_gather_op,
+                gather_tasks,
+                nullptr);
+            cb(v_fa, "qsa_ram_v_compact", il);
+        }
+
+        ggml_tensor * m_args[1] = { plan };
+        mask_fa = ggml_custom_4d(
             ctx0,
-            v_cpy->type,
-            n_embd_head_v, n_kv_heads, u_max, 1,
-            v_args, 2,
-            qsa_ram_kv_gather_op,
-            gather_tasks,
-            nullptr);
-        cb(v_compact, "qsa_ram_v_compact", il);
+            GGML_TYPE_F16,
+            u_max, n_tokens, 1, 1,
+            m_args, 1,
+            qsa_ram_kv_mask_op,
+            n_tokens > 1 ? GGML_N_TASKS_MAX : 1,
+            (void *) (uintptr_t) ram_plan.n_sel);
+        cb(mask_fa, "kq_mask_qsa_ram", il);
+
+        n_kv_hint = std::min<int64_t>(ram_plan.n_sel, u_max);
     }
 
-    ggml_tensor * m_args[1] = { plan };
-    ggml_tensor * mask_compact = ggml_custom_4d(
-        ctx0,
-        GGML_TYPE_F16,
-        u_max, n_tokens, 1, 1,
-        m_args, 1,
-        qsa_ram_kv_mask_op,
-        n_tokens > 1 ? GGML_N_TASKS_MAX : 1,
-        (void *) (uintptr_t) ram_plan.n_sel);
-    cb(mask_compact, "kq_mask_qsa_ram", il);
-
-    // Run FlashAttention on the fastest-PCIe GPU over the compact gathered rows
-    const int64_t n_kv_hint = std::min<int64_t>(ram_plan.n_sel, u_max);
-    ggml_tensor * cur = build_attn_mha(q_cur, k_compact, v_compact, mask_compact, nullptr, nullptr, nullptr, nullptr, nullptr, n_kv_hint, kq_scale, il);
+    // Run FlashAttention on the fastest-PCIe GPU
+    ggml_tensor * cur = build_attn_mha(q_cur, k_fa, v_fa, mask_fa, nullptr, nullptr, nullptr, nullptr, nullptr, n_kv_hint, kq_scale, il);
     {
         ggml_tensor * fa = cur;
         while (fa && fa->op != GGML_OP_FLASH_ATTN_EXT && fa->view_src) {
@@ -1695,7 +1941,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
     const float kq_scale = hparams.f_attention_scale == 0.0f ? 1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
 
     if (ram_kv) {
-        cur = build_attn_qsa_ram_kv(inp, inp_kpool, Qcur, Kcur, Vcur, ram_plan, kq_scale, il);
+        cur = build_attn_qsa_ram_kv(inp, mctx_hyb, inp_kpool, Qcur, Kcur, Vcur, ram_plan, kq_scale, il);
     } else if (sel) {
         cur = build_attn_qsa(inp, Qcur, Kcur, Vcur, sel, sel_rows, inp_kpool->n_sel, kq_scale, il);
     } else {

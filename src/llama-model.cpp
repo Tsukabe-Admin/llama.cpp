@@ -3526,9 +3526,31 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* filter_attn       */ std::move(filter_attn),
                             /* filter_recr       */ std::move(filter_recr));
                     } else if (needs_mem_idx) {
-                        bool     qsa_ram_kv       = false;
-                        uint32_t qsa_ram_kv_max_u = 65536;
+                        bool      qsa_ram_kv             = false;
+                        uint32_t  qsa_ram_kv_max_u       = 65536;
+                        uint32_t  qsa_ram_kv_cache_slots = 0;
+                        ggml_type qsa_idx_type           = GGML_TYPE_COUNT;
                         if (arch == LLM_ARCH_QWEN4EXP && params.ctx_type != LLAMA_CONTEXT_TYPE_MTP && filter_idx != nullptr) {
+                            const char * env_idx_type = std::getenv("LLAMA_QSA_IDX_TYPE");
+                            if (env_idx_type && env_idx_type[0] != '\0') {
+                                if      (std::strcmp(env_idx_type, "f32")    == 0) { qsa_idx_type = GGML_TYPE_F32;    }
+                                else if (std::strcmp(env_idx_type, "f16")    == 0) { qsa_idx_type = GGML_TYPE_F16;    }
+                                else if (std::strcmp(env_idx_type, "bf16")   == 0) { qsa_idx_type = GGML_TYPE_BF16;   }
+                                else if (std::strcmp(env_idx_type, "q8_0")   == 0) { qsa_idx_type = GGML_TYPE_Q8_0;   }
+                                else if (std::strcmp(env_idx_type, "q5_1")   == 0) { qsa_idx_type = GGML_TYPE_Q5_1;   }
+                                else if (std::strcmp(env_idx_type, "q5_0")   == 0) { qsa_idx_type = GGML_TYPE_Q5_0;   }
+                                else if (std::strcmp(env_idx_type, "q4_1")   == 0) { qsa_idx_type = GGML_TYPE_Q4_1;   }
+                                else if (std::strcmp(env_idx_type, "q4_0")   == 0) { qsa_idx_type = GGML_TYPE_Q4_0;   }
+                                else if (std::strcmp(env_idx_type, "iq4_nl") == 0) { qsa_idx_type = GGML_TYPE_IQ4_NL; }
+                                else if (!params.no_alloc) {
+                                    LLAMA_LOG_WARN("%s: unrecognized LLAMA_QSA_IDX_TYPE='%s' (expected f32|f16|bf16|q8_0|q5_1|q5_0|q4_1|q4_0|iq4_nl); using default %s\n",
+                                                   __func__, env_idx_type, ggml_type_name(params.type_k));
+                                }
+                                if (qsa_idx_type != GGML_TYPE_COUNT && !params.no_alloc) {
+                                    LLAMA_LOG_INFO("%s: LLAMA_QSA_IDX_TYPE=%s — overriding QSA GPU indexer KV cache type (main KV remains %s/%s)\n",
+                                                   __func__, ggml_type_name(qsa_idx_type), ggml_type_name(params.type_k), ggml_type_name(params.type_v));
+                                }
+                            }
                             const char * env_ram_kv = std::getenv("LLAMA_QSA_RAM_KV");
                             if (env_ram_kv && env_ram_kv[0] != '\0' && std::strcmp(env_ram_kv, "0") != 0) {
                                 if (cparams.flash_attn && cparams.offload_kqv && cparams.n_seq_max == 1) {
@@ -3540,9 +3562,16 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                                             qsa_ram_kv_max_u = (uint32_t) GGML_PAD(parsed, 256);
                                         }
                                     }
+                                    const char * env_cache_slots = std::getenv("LLAMA_QSA_RAM_KV_CACHE_SLOTS");
+                                    if (env_cache_slots && env_cache_slots[0] != '\0') {
+                                        const unsigned long parsed = std::strtoul(env_cache_slots, nullptr, 10);
+                                        if (parsed >= 2560 && parsed <= 65536) {
+                                            qsa_ram_kv_cache_slots = (uint32_t) GGML_PAD(parsed, 256);
+                                        }
+                                    }
                                     if (!params.no_alloc) {
-                                        LLAMA_LOG_INFO("%s: LLAMA_QSA_RAM_KV enabled — keeping QSA attention KV in host RAM (max_u=%u), indexer & recurrent state on GPU\n",
-                                                       __func__, qsa_ram_kv_max_u);
+                                        LLAMA_LOG_INFO("%s: LLAMA_QSA_RAM_KV enabled — keeping QSA attention KV in host RAM (max_u=%u, gpu_cache_slots=%u), indexer & recurrent state on GPU\n",
+                                                       __func__, qsa_ram_kv_max_u, qsa_ram_kv_cache_slots);
                                     }
                                 } else if (!params.no_alloc) {
                                     LLAMA_LOG_WARN("%s: LLAMA_QSA_RAM_KV requested but requires flash_attn=on, offload_kqv=on, n_seq_max=1 (got fa=%d offload=%d n_seq_max=%u); using default GPU KV\n",
@@ -3553,27 +3582,29 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
 
                         // sparse attention over a per-token indexer cache, in its own memory type
                         res = new llama_memory_hybrid_idx(
-                            /* model             */ *this,
-                            /* no_alloc          */ params.no_alloc,
-                            /* attn_type_k       */ params.type_k,
-                            /* attn_type_v       */ params.type_v,
-                            /* attn_v_trans      */ !cparams.flash_attn,
-                            /* attn_kv_size      */ cparams.n_ctx_seq,
-                            /* attn_n_swa        */ hparams.n_swa,
-                            /* attn_swa_type     */ hparams.swa_type,
-                            /* recurrent_type_k  */ GGML_TYPE_F32,
-                            /* recurrent_type_v  */ GGML_TYPE_F32,
-                            /* recurrent_kv_size */ std::max((uint32_t) 1, cparams.n_seq_max),
-                            /* n_seq_max         */ cparams.n_seq_max,
-                            /* n_rs_seq          */ cparams.n_rs_seq,
-                            /* rs_replay         */ cparams.rs_replay,
-                            /* offload           */ cparams.offload_kqv,
-                            /* unified           */ cparams.kv_unified,
-                            /* filter_attn       */ std::move(filter_attn),
-                            /* filter_recr       */ std::move(filter_recr),
-                            /* filter_idx        */ std::move(filter_idx),
-                            /* ram_kv            */ qsa_ram_kv,
-                            /* ram_kv_max_u      */ qsa_ram_kv_max_u);
+                            /* model              */ *this,
+                            /* no_alloc           */ params.no_alloc,
+                            /* attn_type_k        */ params.type_k,
+                            /* attn_type_v        */ params.type_v,
+                            /* attn_v_trans       */ !cparams.flash_attn,
+                            /* attn_kv_size       */ cparams.n_ctx_seq,
+                            /* attn_n_swa         */ hparams.n_swa,
+                            /* attn_swa_type      */ hparams.swa_type,
+                            /* recurrent_type_k   */ GGML_TYPE_F32,
+                            /* recurrent_type_v   */ GGML_TYPE_F32,
+                            /* recurrent_kv_size  */ std::max((uint32_t) 1, cparams.n_seq_max),
+                            /* n_seq_max          */ cparams.n_seq_max,
+                            /* n_rs_seq           */ cparams.n_rs_seq,
+                            /* rs_replay          */ cparams.rs_replay,
+                            /* offload            */ cparams.offload_kqv,
+                            /* unified            */ cparams.kv_unified,
+                            /* filter_attn        */ std::move(filter_attn),
+                            /* filter_recr        */ std::move(filter_recr),
+                            /* filter_idx         */ std::move(filter_idx),
+                            /* ram_kv             */ qsa_ram_kv,
+                            /* ram_kv_max_u       */ qsa_ram_kv_max_u,
+                            /* type_idx           */ qsa_idx_type,
+                            /* ram_kv_cache_slots */ qsa_ram_kv_cache_slots);
                     } else {
                         res = new llama_memory_hybrid(
                             /* model             */ *this,

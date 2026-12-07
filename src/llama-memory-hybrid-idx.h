@@ -42,7 +42,9 @@ public:
                             /* the indexer cache exists only if this is given */
     const layer_filter_cb & filter_idx,
                      bool   ram_kv = false,
-                 uint32_t   ram_kv_max_u = 65536);
+                 uint32_t   ram_kv_max_u = 65536,
+                ggml_type   type_idx = GGML_TYPE_COUNT,
+                 uint32_t   ram_kv_cache_slots = 0);
 
     // Defined out of line because kpool_layout is incomplete here.
     ~llama_memory_hybrid_idx();
@@ -83,6 +85,48 @@ public:
 
     bool     is_ram_kv()        const { return ram_kv; }
     uint32_t get_ram_kv_max_u() const { return ram_kv_max_u; }
+
+    struct qsa_gpu_kv_layer {
+        int32_t  il      = -1;
+        uint32_t n_slots = 0;
+        uint32_t kv_size = 0;
+
+        ggml_tensor * k = nullptr; // persistent [n_embd_head_k, n_head_kv, n_slots, 1] on GPU
+        ggml_tensor * v = nullptr; // persistent [n_embd_head_v, n_head_kv, n_slots, 1] on GPU
+
+        uint64_t synced_gen = 0;
+        std::vector<int32_t>  cell_to_slot; // [kv_size] -> slot or -1
+        std::vector<int32_t>  slot_to_cell; // [n_slots] -> cell or -1
+        std::vector<int32_t>  lru_prev;     // [n_slots]
+        std::vector<int32_t>  lru_next;     // [n_slots]
+        int32_t lru_head = -1;
+        int32_t lru_tail = -1;
+
+        std::vector<uint32_t> slot_pin;     // [n_slots]
+        uint32_t pin_gen = 0;
+
+        const llama_memory_hybrid_idx * parent = nullptr;
+
+        uint64_t stat_steps  = 0;
+        uint64_t stat_hits   = 0;
+        uint64_t stat_misses = 0;
+        uint64_t stat_bytes  = 0;
+
+        void init_lru(uint32_t slots, uint32_t cap);
+        void reset_lru();
+        void lru_move_tail(int32_t s);
+        void lru_move_head(int32_t s);
+        void invalidate_cell(int32_t c);
+    };
+
+    bool               has_ram_kv_gpu_cache()             const { return ram_kv_cache_slots > 0 && !gpu_kv_layers.empty(); }
+    uint32_t           get_ram_kv_cache_slots()           const { return ram_kv_cache_slots; }
+    qsa_gpu_kv_layer * get_ram_kv_gpu_layer(int32_t il)   const;
+    uint64_t           get_ram_kv_gpu_gen()               const { return gpu_kv_gen; }
+    uint32_t           get_ram_kv_gpu_n_kv()              const { return gpu_kv_cur_n_kv; }
+    void               set_ram_kv_gpu_n_kv(uint32_t n_kv) const { gpu_kv_cur_n_kv = n_kv; }
+    void               invalidate_ram_kv_gpu_cache();
+    void               invalidate_ram_kv_gpu_cells(const llama_kv_cache::slot_info & sinfo);
 
     // The model's indexer pool size.
     uint32_t get_kpool() const { return hparams_idx.indexer_kpool; }
@@ -136,8 +180,15 @@ private:
 
     stale_pos_t mem_idx_stale = stale_pos_clean();
 
-    const bool     ram_kv       = false;
-    const uint32_t ram_kv_max_u = 65536;
+    const bool     ram_kv             = false;
+    const uint32_t ram_kv_max_u       = 65536;
+    const uint32_t ram_kv_cache_slots = 0;
+
+    llama_memory_bufs gpu_kv_bufs;
+    std::vector<std::unique_ptr<qsa_gpu_kv_layer>> gpu_kv_layers;
+    std::vector<qsa_gpu_kv_layer *>                gpu_kv_by_layer;
+    uint64_t                                       gpu_kv_gen = 1;
+    mutable uint32_t                               gpu_kv_cur_n_kv = 0;
 };
 
 class llama_memory_hybrid_idx_context : public llama_memory_hybrid_context {
@@ -195,8 +246,13 @@ public:
     // nullptr with no indexer
     const llama_kv_cache_context * get_idx() const;
 
-    bool     is_ram_kv()        const { return mem != nullptr && mem->is_ram_kv(); }
-    uint32_t get_ram_kv_max_u() const { return mem != nullptr ? mem->get_ram_kv_max_u() : 65536; }
+    bool     is_ram_kv()              const { return mem != nullptr && mem->is_ram_kv(); }
+    uint32_t get_ram_kv_max_u()       const { return mem != nullptr ? mem->get_ram_kv_max_u() : 65536; }
+    bool     has_ram_kv_gpu_cache()   const { return mem != nullptr && mem->has_ram_kv_gpu_cache(); }
+    uint32_t get_ram_kv_cache_slots() const { return mem != nullptr ? mem->get_ram_kv_cache_slots() : 0; }
+    llama_memory_hybrid_idx::qsa_gpu_kv_layer * get_ram_kv_gpu_layer(int32_t il) const {
+        return mem != nullptr ? mem->get_ram_kv_gpu_layer(il) : nullptr;
+    }
 
     // streams in the current slot info, the `ns` of get_k/get_v; 1 if unified
     uint32_t get_n_stream() const;
