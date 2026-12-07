@@ -1851,7 +1851,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa_ram_kv(
         gpu_cache_layer->k != nullptr && gpu_cache_layer->v != nullptr &&
         gpu_cache_layer->ram_k_vk != nullptr && gpu_cache_layer->ram_v_vk != nullptr &&
         gpu_cache_layer->gpu_lru_state != nullptr) {
-        // Zero-split Vulkan decode path: store K/V into host-imported DDR5 RAM on GPU,
+        // Zero-split GPU decode path (Vulkan/CUDA): store K/V into host-imported DDR5 RAM on GPU,
         // update VRAM working-set cache + copy only misses directly on GPU, then run indirect kv_rows FA.
         const int64_t n_slots = (int64_t) gpu_cache_layer->n_slots;
         const int64_t n_rows  = GGML_PAD(std::max<int64_t>(std::min<int64_t>(ram_plan.n_kv_raw, ram_plan.n_sel), 1), 256);

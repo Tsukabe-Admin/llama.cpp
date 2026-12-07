@@ -150,7 +150,7 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         }
         ggml_backend_dev_t lru_pinned_dev = fa_auto ? nullptr : pinned_dev;
 
-        // LLAMA_QSA_RAM_KV_GPU_LRU (default 1): zero-split Vulkan GPU-LRU reading host-imported DDR5 RAM KV directly
+        // LLAMA_QSA_RAM_KV_GPU_LRU (default 1): zero-split GPU-LRU (Vulkan/CUDA) reading host-imported DDR5 RAM KV directly
         const bool want_vk_gpu_lru = []() {
             const char * env = std::getenv("LLAMA_QSA_RAM_KV_GPU_LRU");
             return env == nullptr || env[0] == '\0' || std::strcmp(env, "0") != 0;
@@ -293,7 +293,7 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         for (auto & [buft, ctx] : ctx_map) {
             ggml_backend_buffer_t buf = gpu_kv_bufs.emplace(std::move(ctx), buft, "qsa gpu kv cache");
             if (!no_alloc) {
-                LLAMA_LOG_INFO("%s: %10s QSA GPU KV buffers = %8.2f MiB (LRU %u slots x %zu RAM-KV layers + shared prefill cap=%u, fa_mode=%s, vk_gpu_lru=%zu/%zu)\n",
+                LLAMA_LOG_INFO("%s: %10s QSA GPU KV buffers = %8.2f MiB (LRU %u slots x %zu RAM-KV layers + shared prefill cap=%u, fa_mode=%s, gpu_lru=%zu/%zu)\n",
                                __func__, ggml_backend_buffer_name(buf),
                                ggml_backend_buffer_get_size(buf) / 1024.0 / 1024.0,
                                this->ram_kv_cache_slots, gpu_kv_layers.size(),
@@ -861,7 +861,7 @@ llama_memory_hybrid_idx::~llama_memory_hybrid_idx() {
     if (total_req > 0) {
         LLAMA_LOG_INFO("qsa_ram_kv_gpu_cache%s: steps = %" PRIu64 ", hits = %" PRIu64 ", misses = %" PRIu64
                        ", hit rate = %.2f%%, uploaded = %.2f MiB (avg %.1f misses/layer-step)\n",
-                       any_vk_lru ? " (vk-zero-split)" : "",
+                       any_vk_lru ? " (gpu-zero-split)" : "",
                        total_steps, total_hits, total_misses,
                        100.0 * (double) total_hits / (double) total_req,
                        (double) total_bytes / (1024.0 * 1024.0),

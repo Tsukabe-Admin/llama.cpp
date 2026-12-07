@@ -73,6 +73,7 @@
 #include "ggml-cuda/fill.cuh"
 #include "ggml-cuda/lightning-indexer.cuh"
 #include "ggml-cuda/top-k-mask.cuh"
+#include "ggml-cuda/qsa-kv-cache.cuh"
 #include "ggml.h"
 
 #include <algorithm>
@@ -1032,15 +1033,26 @@ ggml_backend_cuda_context::~ggml_backend_cuda_context() {
 struct ggml_backend_cuda_buffer_context {
     int device;
     void * dev_ptr = nullptr;
+    void * host_ptr = nullptr;
+    bool host_registered = false;
     std::string name;
 
-    ggml_backend_cuda_buffer_context(int device, void * dev_ptr) :
-        device(device), dev_ptr(dev_ptr),
+    ggml_backend_cuda_buffer_context(int device, void * dev_ptr, void * host_ptr = nullptr, bool host_registered = false) :
+        device(device), dev_ptr(dev_ptr), host_ptr(host_ptr), host_registered(host_registered),
         name(GGML_CUDA_NAME + std::to_string(device)) {
     }
 
     ~ggml_backend_cuda_buffer_context() {
-        CUDA_CHECK(cudaFree(dev_ptr));
+        if (host_ptr != nullptr) {
+            if (host_registered) {
+                cudaError_t err = cudaHostUnregister(host_ptr);
+                if (err != cudaSuccess) {
+                    (void)cudaGetLastError();
+                }
+            }
+        } else {
+            CUDA_CHECK(cudaFree(dev_ptr));
+        }
     }
 };
 
@@ -2963,6 +2975,9 @@ static bool ggml_cuda_compute_forward(ggml_backend_cuda_context & ctx, struct gg
         case GGML_OP_TOP_K_MASK:
             ggml_cuda_op_top_k_mask(ctx, dst);
             break;
+        case GGML_OP_QSA_KV_CACHE:
+            ggml_cuda_op_qsa_kv_cache(ctx, dst);
+            break;
         case GGML_OP_CUSTOM:
             if (!ggml_cuda_op_internal(ctx, dst)) {
                 return false;
@@ -4186,6 +4201,53 @@ static ggml_backend_buffer_type_t ggml_backend_cuda_device_get_host_buffer_type(
     return ggml_backend_cuda_host_buffer_type();
 }
 
+static ggml_backend_buffer_t ggml_backend_cuda_device_buffer_from_host_ptr(ggml_backend_dev_t dev, void * ptr, size_t size, size_t max_tensor_size) {
+    GGML_UNUSED(max_tensor_size);
+#if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+    if (ptr == nullptr || size == 0) {
+        return nullptr;
+    }
+
+    ggml_backend_cuda_device_context * dev_ctx = (ggml_backend_cuda_device_context *)dev->context;
+    ggml_cuda_set_device(dev_ctx->device);
+
+    bool registered_by_us = false;
+    cudaError_t err = cudaHostRegister(ptr, size, cudaHostRegisterMapped | cudaHostRegisterPortable);
+    if (err == cudaSuccess) {
+        registered_by_us = true;
+    } else if (err == cudaErrorHostMemoryAlreadyRegistered) {
+        (void)cudaGetLastError();
+    } else {
+        (void)cudaGetLastError();
+        GGML_LOG_WARN("%s: cudaHostRegister failed for %.2f MiB on device %d: %s\n",
+                      __func__, size / 1024.0 / 1024.0, dev_ctx->device, cudaGetErrorString(err));
+        return nullptr;
+    }
+
+    void * dev_ptr = nullptr;
+    err = cudaHostGetDevicePointer(&dev_ptr, ptr, 0);
+    if (err != cudaSuccess || dev_ptr == nullptr) {
+        (void)cudaGetLastError();
+        if (registered_by_us) {
+            (void)cudaHostUnregister(ptr);
+            (void)cudaGetLastError();
+        }
+        GGML_LOG_WARN("%s: cudaHostGetDevicePointer failed on device %d: %s\n",
+                      __func__, dev_ctx->device, cudaGetErrorString(err));
+        return nullptr;
+    }
+
+    ggml_backend_buffer_type_t buft = ggml_backend_cuda_device_get_buffer_type(dev);
+    ggml_backend_cuda_buffer_context * ctx = new ggml_backend_cuda_buffer_context(dev_ctx->device, dev_ptr, ptr, registered_by_us);
+    return ggml_backend_buffer_init(buft, ggml_backend_cuda_buffer_interface, ctx, size);
+#else
+    GGML_UNUSED(dev);
+    GGML_UNUSED(ptr);
+    GGML_UNUSED(size);
+    return nullptr;
+#endif // !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
+}
+
 // TODO: move these functions here
 static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const ggml_tensor * op) {
     ggml_backend_cuda_device_context * dev_ctx = (ggml_backend_cuda_device_context *) dev->context;
@@ -4711,6 +4773,19 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             return ggml_cuda_lightning_indexer_supported(dev_ctx->device, op);
         case GGML_OP_TOP_K_MASK:
             return op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32;
+        case GGML_OP_QSA_KV_CACHE:
+            {
+                if (op->src[1] == nullptr) {
+                    return op->type == GGML_TYPE_F16 && op->src[0] != nullptr && op->src[0]->type == GGML_TYPE_I32;
+                }
+                const int32_t n_rows = ggml_get_op_params_i32(op, 0);
+                return op->type == GGML_TYPE_I32 &&
+                       n_rows > 0 && n_rows <= 4096 &&
+                       op->src[0]->nb[1] % 16 == 0 && op->src[1]->nb[1] % 16 == 0 &&
+                       op->src[0]->nb[1] == op->src[2]->nb[2] &&
+                       op->src[1]->nb[1] == op->src[3]->nb[2] &&
+                       op->src[2]->ne[2] >= n_rows;
+            }
         case GGML_OP_CUSTOM:
             return ggml_cuda_internal_op_supported(op);
         case GGML_OP_SLEEP:
@@ -4792,7 +4867,7 @@ static const ggml_backend_device_i ggml_backend_cuda_device_interface = {
     /* .init_backend            = */ ggml_backend_cuda_device_init_backend,
     /* .get_buffer_type         = */ ggml_backend_cuda_device_get_buffer_type,
     /* .get_host_buffer_type    = */ ggml_backend_cuda_device_get_host_buffer_type,
-    /* .buffer_from_host_ptr    = */ NULL,
+    /* .buffer_from_host_ptr    = */ ggml_backend_cuda_device_buffer_from_host_ptr,
     /* .supports_op             = */ ggml_backend_cuda_device_supports_op,
     /* .supports_buft           = */ ggml_backend_cuda_device_supports_buft,
     /* .offload_op              = */ ggml_backend_cuda_device_offload_op,
