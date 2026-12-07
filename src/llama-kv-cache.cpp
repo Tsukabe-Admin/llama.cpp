@@ -80,7 +80,8 @@ llama_kv_cache::llama_kv_cache(
     const  layer_reuse_cb & reuse,
     const  layer_share_cb & share,
                const char * name_tag,
-                     bool   is_indexer) :
+                     bool   is_indexer,
+                     bool   offload_rot) :
     model(model), hparams(hparams), v_trans(v_trans),
     n_seq_max(n_seq_max), n_stream(unified ? 1 : n_seq_max), n_swa(n_swa), is_indexer(is_indexer),
     attn_rot_bufs(no_alloc), swa_type(swa_type), ctxs_bufs(no_alloc),
@@ -367,13 +368,13 @@ llama_kv_cache::llama_kv_cache(
         }
     }
 
-    init_rotation(name_tag);
+    init_rotation(name_tag, offload_rot);
 
     const char * LLAMA_KV_CACHE_DEBUG = getenv("LLAMA_KV_CACHE_DEBUG");
     debug = LLAMA_KV_CACHE_DEBUG ? atoi(LLAMA_KV_CACHE_DEBUG) : 0;
 }
 
-void llama_kv_cache::init_rotation(const char * name_tag) {
+void llama_kv_cache::init_rotation(const char * name_tag, bool offload_rot) {
     if (!(n_rot_k || n_rot_v) || layers.empty()) {
         return;
     }
@@ -387,7 +388,9 @@ void llama_kv_cache::init_rotation(const char * name_tag) {
                 continue;
             }
 
-            const auto buft = ggml_backend_buffer_get_type(cache->buffer);
+            const auto buft = offload_rot
+                ? ggml_backend_dev_buffer_type(model.dev_layer(layer.il))
+                : ggml_backend_buffer_get_type(cache->buffer);
             auto & ctx = ctx_map[buft];
             if (!ctx) {
                 ggml_init_params params = { 2*layers.size()*ggml_tensor_overhead(), nullptr, true };
@@ -1256,6 +1259,16 @@ uint32_t llama_kv_cache::get_size() const {
     const auto & cells = v_cells[seq_to_stream[0]];
 
     return cells.size();
+}
+
+uint32_t llama_kv_cache::get_used_max() const {
+    uint32_t res = 0;
+
+    for (const auto & cells : v_cells) {
+        res = std::max(res, cells.used_max_p1());
+    }
+
+    return res;
 }
 
 uint32_t llama_kv_cache::get_n_seq_max() const {

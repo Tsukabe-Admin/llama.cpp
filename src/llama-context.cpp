@@ -3310,6 +3310,27 @@ llm_graph_cb llama_context::graph_get_cb() const {
             ggml_set_name(cur, name);
         }
 
+        // Pin sparse RAM-KV FlashAttention onto a single fast-PCIe GPU (default: first GPU / index 0)
+        // so gathered KV blocks never traverse a narrower secondary PCIe slot (e.g. x2/x4).
+        if (il != -1 && strcmp(name, "qsa_ram_fa") == 0) {
+            static const int fa_gpu_idx = []() {
+                const char * env = std::getenv("LLAMA_QSA_RAM_KV_FA_GPU");
+                return (env && env[0] != '\0') ? std::atoi(env) : 0;
+            }();
+            if (fa_gpu_idx >= 0) {
+                int gpu_seen = 0;
+                for (const auto & backend : backends) {
+                    if (ggml_backend_dev_type(ggml_backend_get_device(backend.get())) == GGML_BACKEND_DEVICE_TYPE_GPU) {
+                        if (gpu_seen == fa_gpu_idx && ggml_backend_supports_op(backend.get(), cur)) {
+                            ggml_backend_sched_set_tensor_backend(sched.get(), cur, backend.get());
+                            break;
+                        }
+                        ++gpu_seen;
+                    }
+                }
+            }
+        }
+
         // - norm may be automatically assigned to the backend of the previous layer, increasing data transfer between backends
         // - force the last op of the layer on the specified backend to avoid running it on the backend of the next layer due to scheduling
         // FIXME: fix in ggml_backend_sched

@@ -40,7 +40,9 @@ public:
     const layer_filter_cb & filter_attn,
     const layer_filter_cb & filter_recr,
                             /* the indexer cache exists only if this is given */
-    const layer_filter_cb & filter_idx);
+    const layer_filter_cb & filter_idx,
+                     bool   ram_kv = false,
+                 uint32_t   ram_kv_max_u = 65536);
 
     // Defined out of line because kpool_layout is incomplete here.
     ~llama_memory_hybrid_idx();
@@ -78,6 +80,9 @@ public:
     //
 
     llama_kv_cache * get_mem_idx() const;   // nullptr when the model carries no indexer
+
+    bool     is_ram_kv()        const { return ram_kv; }
+    uint32_t get_ram_kv_max_u() const { return ram_kv_max_u; }
 
     // The model's indexer pool size.
     uint32_t get_kpool() const { return hparams_idx.indexer_kpool; }
@@ -130,6 +135,9 @@ private:
     llama_pos mem_idx_stale_pos(llama_seq_id seq_id, llama_pos p0) const;
 
     stale_pos_t mem_idx_stale = stale_pos_clean();
+
+    const bool     ram_kv       = false;
+    const uint32_t ram_kv_max_u = 65536;
 };
 
 class llama_memory_hybrid_idx_context : public llama_memory_hybrid_context {
@@ -186,6 +194,9 @@ public:
 
     // nullptr with no indexer
     const llama_kv_cache_context * get_idx() const;
+
+    bool     is_ram_kv()        const { return mem != nullptr && mem->is_ram_kv(); }
+    uint32_t get_ram_kv_max_u() const { return mem != nullptr ? mem->get_ram_kv_max_u() : 65536; }
 
     // streams in the current slot info, the `ns` of get_k/get_v; 1 if unified
     uint32_t get_n_stream() const;

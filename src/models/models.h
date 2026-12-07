@@ -3196,6 +3196,32 @@ struct llama_model_qwen4exp : public llama_model_base {
                           float   kq_scale,
                             int   il);
 
+        // sparse RAM-KV self-attention: gather only the selected KV rows from host RAM to GPU
+        struct qsa_ram_plan {
+            ggml_tensor * top_k     = nullptr; // I32 [n_top, n_tokens] (GPU)
+            ggml_tensor * top_score = nullptr; // F32 [1, n_top, n_tokens] (GPU)
+            int64_t       u_max     = 0;
+            int64_t       n_sel     = 0;
+            int64_t       n_kv_raw  = 0;
+        };
+
+        qsa_ram_plan build_qsa_sel_ram_kv(
+  const llama_memory_hybrid_idx_context * mctx_hyb,
+          llm_graph_input_kpool * inp_kpool,
+                    ggml_tensor * cur,
+                    ggml_tensor * inp_pos,
+                            int   il);
+
+        ggml_tensor * build_attn_qsa_ram_kv(
+        llm_graph_input_attn_kv * inp,
+          llm_graph_input_kpool * inp_kpool,
+                    ggml_tensor * q_cur,
+                    ggml_tensor * k_cur,
+                    ggml_tensor * v_cur,
+           const qsa_ram_plan   & ram_plan,
+                          float   kq_scale,
+                            int   il);
+
         // the QSA layers share one set of k-pool inputs, see llama_memory_hybrid_idx
         llm_graph_input_kpool * build_inp_kpool(const llama_memory_hybrid_idx_context * mctx_hyb);
 

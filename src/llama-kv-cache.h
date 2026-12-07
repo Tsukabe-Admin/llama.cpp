@@ -116,7 +116,9 @@ public:
         // a model can hold more than one cache, so the tensor names have to stay unique
                  const char *   name_tag = "",
         // lightning indexer keys are rotated with the indexer RoPE parameters
-                       bool   is_indexer = false);
+                       bool   is_indexer = false,
+        // keep tiny Hadamard rotation matrices on the layer GPU even when the KV cache sits in host RAM
+                       bool   offload_rot = false);
 
     ~llama_kv_cache() = default;
 
@@ -158,6 +160,7 @@ public:
     //
 
     uint32_t get_size()     const;
+    uint32_t get_used_max() const;
     uint32_t get_n_seq_max() const;
     uint32_t get_n_stream() const;
 
@@ -321,7 +324,7 @@ private:
     // keep constants separate from mutable KV buffers
     llama_memory_bufs attn_rot_bufs;
 
-    void init_rotation(const char * name_tag);
+    void init_rotation(const char * name_tag, bool offload_rot);
 
     // env: LLAMA_KV_CACHE_DEBUG
     int debug = 0;

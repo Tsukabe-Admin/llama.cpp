@@ -39,14 +39,17 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
                             /* layer filters */
     const layer_filter_cb & filter_attn,
     const layer_filter_cb & filter_recr,
-    const layer_filter_cb & filter_idx) :
+    const layer_filter_cb & filter_idx,
+                     bool   ram_kv,
+                 uint32_t   ram_kv_max_u) :
     llama_memory_hybrid(
         model,
         no_alloc,
         type_k, type_v, v_trans, kv_size, n_swa, swa_type,
         type_r, type_s, rs_size,
         n_seq_max, n_rs_seq, rs_replay, offload, unified,
-        filter_attn, filter_recr),
+        filter_attn, filter_recr,
+        ram_kv ? 0 : -1),
     hparams_idx(model.hparams),
     mem_idx(filter_idx == nullptr ? nullptr : [&] {
         // MQA with a single key head of indexer_head_size, as llama_kv_cache_dsa shapes its own
@@ -69,7 +72,9 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
             model, no_alloc, hparams_idx, type_k, type_v, v_trans, offload, unified,
             kv_size, n_seq_max, n_swa, swa_type,
             nullptr, filter_idx, nullptr, nullptr, "idx_");
-    }()) {}
+    }()),
+    ram_kv(ram_kv),
+    ram_kv_max_u(ram_kv_max_u) {}
 
 llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr & balloc, uint32_t n_ubatch, bool embd_all) {
     // note: repeats llama_memory_hybrid::init_batch, as the indexer needs the attention slot infos that the base context hides
@@ -79,12 +84,26 @@ llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr 
         // follow the recurrent pattern for creating the ubatch splits
         std::vector<llama_ubatch> ubatches;
 
+        const uint32_t n_sel_max   = hparams_idx.indexer_top_k + (hparams_idx.indexer_kpool > 0 ? hparams_idx.indexer_kpool - 1 : 0);
+        const uint32_t max_ub_deep = (ram_kv && n_sel_max > 0) ? std::max<uint32_t>(1, ram_kv_max_u / n_sel_max) : n_ubatch;
+        const uint32_t used_base   = ram_kv ? get_mem_attn()->get_used_max() : 0;
+        const uint32_t kv_cap      = ram_kv ? get_mem_attn()->get_size()     : 0;
+
         while (true) {
+            uint32_t ub_limit = n_ubatch;
+            if (ram_kv && ub_limit > max_ub_deep) {
+                const uint32_t est_used = used_base + balloc.get_n_used() + ub_limit;
+                const uint32_t est_n_kv = std::min(kv_cap, std::max<uint32_t>(256, GGML_PAD(est_used, 256)));
+                if (est_n_kv > ram_kv_max_u) {
+                    ub_limit = max_ub_deep;
+                }
+            }
+
             llama_ubatch ubatch;
 
             if (embd_all) {
                 // if all tokens are output, split by sequence
-                ubatch = balloc.split_seq(n_ubatch);
+                ubatch = balloc.split_seq(ub_limit);
             } else {
                 // Use non-sequential split when KV cache is unified (needed for hellaswag/winogrande/multiple-choice)
                 const bool unified = (get_mem_attn()->get_n_stream() == 1);
@@ -93,8 +112,12 @@ llama_memory_context_ptr llama_memory_hybrid_idx::init_batch(llama_batch_allocr 
                 // the trailing (1 + n_rs_seq) tokens of each seq must stay in the same ubatch
                 //   so that the rollback snapshots remain valid
                 const uint32_t n_rs_seq = get_mem_recr()->n_rs_seq;
+                const uint32_t min_tail = n_rs_seq > 0 ? n_rs_seq + 1 : 0;
+                if (min_tail > 0 && ub_limit < min_tail) {
+                    ub_limit = min_tail;
+                }
 
-                ubatch = balloc.split_equal(n_ubatch, !unified, n_rs_seq > 0 ? n_rs_seq + 1 : 0);
+                ubatch = balloc.split_equal(ub_limit, !unified, min_tail);
             }
 
             if (ubatch.n_tokens == 0) {

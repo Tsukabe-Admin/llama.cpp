@@ -3526,6 +3526,31 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* filter_attn       */ std::move(filter_attn),
                             /* filter_recr       */ std::move(filter_recr));
                     } else if (needs_mem_idx) {
+                        bool     qsa_ram_kv       = false;
+                        uint32_t qsa_ram_kv_max_u = 65536;
+                        if (arch == LLM_ARCH_QWEN4EXP && params.ctx_type != LLAMA_CONTEXT_TYPE_MTP && filter_idx != nullptr) {
+                            const char * env_ram_kv = std::getenv("LLAMA_QSA_RAM_KV");
+                            if (env_ram_kv && env_ram_kv[0] != '\0' && std::strcmp(env_ram_kv, "0") != 0) {
+                                if (cparams.flash_attn && cparams.offload_kqv && cparams.n_seq_max == 1) {
+                                    qsa_ram_kv = true;
+                                    const char * env_max_u = std::getenv("LLAMA_QSA_RAM_KV_MAX_U");
+                                    if (env_max_u && env_max_u[0] != '\0') {
+                                        const unsigned long parsed = std::strtoul(env_max_u, nullptr, 10);
+                                        if (parsed >= 4096 && parsed <= 262144) {
+                                            qsa_ram_kv_max_u = (uint32_t) GGML_PAD(parsed, 256);
+                                        }
+                                    }
+                                    if (!params.no_alloc) {
+                                        LLAMA_LOG_INFO("%s: LLAMA_QSA_RAM_KV enabled — keeping QSA attention KV in host RAM (max_u=%u), indexer & recurrent state on GPU\n",
+                                                       __func__, qsa_ram_kv_max_u);
+                                    }
+                                } else if (!params.no_alloc) {
+                                    LLAMA_LOG_WARN("%s: LLAMA_QSA_RAM_KV requested but requires flash_attn=on, offload_kqv=on, n_seq_max=1 (got fa=%d offload=%d n_seq_max=%u); using default GPU KV\n",
+                                                   __func__, (int) cparams.flash_attn, (int) cparams.offload_kqv, cparams.n_seq_max);
+                                }
+                            }
+                        }
+
                         // sparse attention over a per-token indexer cache, in its own memory type
                         res = new llama_memory_hybrid_idx(
                             /* model             */ *this,
@@ -3546,7 +3571,9 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                             /* unified           */ cparams.kv_unified,
                             /* filter_attn       */ std::move(filter_attn),
                             /* filter_recr       */ std::move(filter_recr),
-                            /* filter_idx        */ std::move(filter_idx));
+                            /* filter_idx        */ std::move(filter_idx),
+                            /* ram_kv            */ qsa_ram_kv,
+                            /* ram_kv_max_u      */ qsa_ram_kv_max_u);
                     } else {
                         res = new llama_memory_hybrid(
                             /* model             */ *this,
