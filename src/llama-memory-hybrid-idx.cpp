@@ -84,7 +84,7 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
     ram_kv_max_u(ram_kv_max_u),
     ram_kv_cache_slots(ram_kv && offload ? ram_kv_cache_slots : 0),
     gpu_kv_bufs(no_alloc) {
-    if (this->ram_kv_cache_slots > 0 && filter_idx != nullptr) {
+    if (ram_kv && offload && filter_idx != nullptr) {
         const uint32_t n_layer_all = model.hparams.n_layer_all;
         gpu_kv_by_layer.assign(n_layer_all, nullptr);
 
@@ -114,7 +114,7 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
                 return it->second.get();
             }
             ggml_init_params p = {
-                /*.mem_size   =*/ (size_t) (2 * n_layer_all + 8) * ggml_tensor_overhead(),
+                /*.mem_size   =*/ (size_t) (2 * n_layer_all + 16) * ggml_tensor_overhead(),
                 /*.mem_buffer =*/ nullptr,
                 /*.no_alloc   =*/ true,
             };
@@ -127,43 +127,68 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
             return raw;
         };
 
+        int64_t common_n_head_kv = -1;
+        bool    uniform_n_head_kv = true;
+        ggml_backend_dev_t first_layer_dev = nullptr;
+
         for (uint32_t il = 0; il < n_layer_all; ++il) {
             if (!filter_idx(il)) {
                 continue;
             }
-            ggml_backend_dev_t dev = pinned_dev ? pinned_dev : model.dev_layer(il);
-            ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(dev);
-            ggml_context * ctx = get_ctx(buft);
-
-            const int64_t n_embd_head_k = model.hparams.n_embd_head_k();
-            const int64_t n_embd_head_v = model.hparams.n_embd_head_v();
-            const int64_t n_head_kv     = model.hparams.n_head_kv(il);
-
-            auto layer = std::make_unique<qsa_gpu_kv_layer>();
-            layer->il      = (int32_t) il;
-            layer->n_slots = this->ram_kv_cache_slots;
-            layer->kv_size = kv_size;
-            layer->parent  = this;
-            layer->k = ggml_new_tensor_4d(ctx, type_k, n_embd_head_k, n_head_kv, this->ram_kv_cache_slots, 1);
-            layer->v = ggml_new_tensor_4d(ctx, type_v, n_embd_head_v, n_head_kv, this->ram_kv_cache_slots, 1);
-            ggml_format_name(layer->k, "qsa_gpu_cache_k_l%u", il);
-            ggml_format_name(layer->v, "qsa_gpu_cache_v_l%u", il);
-            if (!no_alloc) {
-                layer->init_lru(this->ram_kv_cache_slots, kv_size);
-                layer->synced_gen = gpu_kv_gen;
+            const int64_t n_head_kv = model.hparams.n_head_kv(il);
+            if (common_n_head_kv < 0) {
+                common_n_head_kv = n_head_kv;
+                first_layer_dev  = model.dev_layer(il);
+            } else if (common_n_head_kv != n_head_kv) {
+                uniform_n_head_kv = false;
             }
 
-            gpu_kv_by_layer[il] = layer.get();
-            gpu_kv_layers.push_back(std::move(layer));
+            if (this->ram_kv_cache_slots > 0) {
+                ggml_backend_dev_t dev = pinned_dev ? pinned_dev : model.dev_layer(il);
+                ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(dev);
+                ggml_context * ctx = get_ctx(buft);
+
+                const int64_t n_embd_head_k = model.hparams.n_embd_head_k();
+                const int64_t n_embd_head_v = model.hparams.n_embd_head_v();
+
+                auto layer = std::make_unique<qsa_gpu_kv_layer>();
+                layer->il      = (int32_t) il;
+                layer->n_slots = this->ram_kv_cache_slots;
+                layer->kv_size = kv_size;
+                layer->parent  = this;
+                layer->k = ggml_new_tensor_4d(ctx, type_k, n_embd_head_k, n_head_kv, this->ram_kv_cache_slots, 1);
+                layer->v = ggml_new_tensor_4d(ctx, type_v, n_embd_head_v, n_head_kv, this->ram_kv_cache_slots, 1);
+                ggml_format_name(layer->k, "qsa_gpu_cache_k_l%u", il);
+                ggml_format_name(layer->v, "qsa_gpu_cache_v_l%u", il);
+                if (!no_alloc) {
+                    layer->init_lru(this->ram_kv_cache_slots, kv_size);
+                    layer->synced_gen = gpu_kv_gen;
+                }
+
+                gpu_kv_by_layer[il] = layer.get();
+                gpu_kv_layers.push_back(std::move(layer));
+            }
+        }
+
+        // Shared single-layer GPU prefill staging buffer so deep prefill uploads only u_cnt live rows (not zero tail)
+        if (uniform_n_head_kv && common_n_head_kv > 0 && pinned_dev != nullptr && this->ram_kv_max_u > 0) {
+            const uint32_t prefill_cap = std::min<uint32_t>(kv_size, this->ram_kv_max_u);
+            ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(pinned_dev ? pinned_dev : first_layer_dev);
+            ggml_context * ctx = get_ctx(buft);
+            gpu_prefill_k = ggml_new_tensor_4d(ctx, type_k, model.hparams.n_embd_head_k(), common_n_head_kv, prefill_cap, 1);
+            gpu_prefill_v = ggml_new_tensor_4d(ctx, type_v, model.hparams.n_embd_head_v(), common_n_head_kv, prefill_cap, 1);
+            ggml_set_name(gpu_prefill_k, "qsa_gpu_prefill_k");
+            ggml_set_name(gpu_prefill_v, "qsa_gpu_prefill_v");
         }
 
         for (auto & [buft, ctx] : ctx_map) {
             ggml_backend_buffer_t buf = gpu_kv_bufs.emplace(std::move(ctx), buft, "qsa gpu kv cache");
             if (!no_alloc) {
-                LLAMA_LOG_INFO("%s: %10s QSA GPU working-set KV cache = %8.2f MiB (%u slots x %zu layers)\n",
+                LLAMA_LOG_INFO("%s: %10s QSA GPU KV buffers = %8.2f MiB (LRU %u slots x %zu layers + shared prefill cap=%u)\n",
                                __func__, ggml_backend_buffer_name(buf),
                                ggml_backend_buffer_get_size(buf) / 1024.0 / 1024.0,
-                               this->ram_kv_cache_slots, gpu_kv_layers.size());
+                               this->ram_kv_cache_slots, gpu_kv_layers.size(),
+                               gpu_prefill_k ? (uint32_t) gpu_prefill_k->ne[2] : 0u);
             }
         }
     }

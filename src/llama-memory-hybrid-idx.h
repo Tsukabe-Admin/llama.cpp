@@ -122,6 +122,8 @@ public:
     bool               has_ram_kv_gpu_cache()             const { return ram_kv_cache_slots > 0 && !gpu_kv_layers.empty(); }
     uint32_t           get_ram_kv_cache_slots()           const { return ram_kv_cache_slots; }
     qsa_gpu_kv_layer * get_ram_kv_gpu_layer(int32_t il)   const;
+    ggml_tensor *      get_ram_kv_prefill_k()             const { return gpu_prefill_k; }
+    ggml_tensor *      get_ram_kv_prefill_v()             const { return gpu_prefill_v; }
     uint64_t           get_ram_kv_gpu_gen()               const { return gpu_kv_gen; }
     uint32_t           get_ram_kv_gpu_n_kv()              const { return gpu_kv_cur_n_kv; }
     void               set_ram_kv_gpu_n_kv(uint32_t n_kv) const { gpu_kv_cur_n_kv = n_kv; }
@@ -185,6 +187,8 @@ private:
     const uint32_t ram_kv_cache_slots = 0;
 
     llama_memory_bufs gpu_kv_bufs;
+    ggml_tensor *     gpu_prefill_k = nullptr; // shared [n_embd_head_k, n_head_kv, ram_kv_max_u, 1] on FA GPU
+    ggml_tensor *     gpu_prefill_v = nullptr; // shared [n_embd_head_v, n_head_kv, ram_kv_max_u, 1] on FA GPU
     std::vector<std::unique_ptr<qsa_gpu_kv_layer>> gpu_kv_layers;
     std::vector<qsa_gpu_kv_layer *>                gpu_kv_by_layer;
     uint64_t                                       gpu_kv_gen = 1;
@@ -253,6 +257,9 @@ public:
     llama_memory_hybrid_idx::qsa_gpu_kv_layer * get_ram_kv_gpu_layer(int32_t il) const {
         return mem != nullptr ? mem->get_ram_kv_gpu_layer(il) : nullptr;
     }
+    ggml_tensor * get_ram_kv_prefill_k() const { return mem != nullptr ? mem->get_ram_kv_prefill_k() : nullptr; }
+    ggml_tensor * get_ram_kv_prefill_v() const { return mem != nullptr ? mem->get_ram_kv_prefill_v() : nullptr; }
+    const llama_memory_hybrid_idx * get_mem_ptr() const { return mem; }
 
     // streams in the current slot info, the `ns` of get_k/get_v; 1 if unified
     uint32_t get_n_stream() const;
