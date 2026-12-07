@@ -98,14 +98,14 @@ public:
         ggml_tensor * k = nullptr; // persistent [n_embd_head_k, n_head_kv, n_slots, 1] on GPU
         ggml_tensor * v = nullptr; // persistent [n_embd_head_v, n_head_kv, n_slots, 1] on GPU
 
-        // Zero-split Vulkan GPU-LRU path (aliases mem_attn host DDR5 RAM directly via buffer_from_host_ptr)
-        bool                    vk_gpu_lru    = false;
-        bool                    vk_clean      = true;
+        // Zero-split GPU-LRU path (aliases mem_attn host system RAM directly via buffer_from_host_ptr)
+        bool                    gpu_lru       = false;
+        bool                    gpu_lru_clean = true;
         uint32_t                max_rows      = 0;
-        ggml_backend_buffer_ptr host_vk_buf;
-        ggml_context_ptr        host_vk_ctx;
-        ggml_tensor *           ram_k_vk      = nullptr;
-        ggml_tensor *           ram_v_vk      = nullptr;
+        ggml_backend_buffer_ptr host_dev_buf;
+        ggml_context_ptr        host_dev_ctx;
+        ggml_tensor *           ram_k_dev     = nullptr;
+        ggml_tensor *           ram_v_dev     = nullptr;
         ggml_tensor *           gpu_lru_state = nullptr; // I32: header[8] + miss_pairs[2*max_rows] + slot_kv[n_slots] + slot_step[n_slots] + kv_to_slot[kv_size]
 
         uint64_t synced_gen = 0;
@@ -132,9 +132,9 @@ public:
 
         void init_lru(uint32_t slots, uint32_t cap);
         void reset_lru();
-        void init_vk_lru();
-        void reset_vk_lru();
-        void invalidate_vk_cell_range(uint32_t start, uint32_t count);
+        void init_gpu_lru();
+        void reset_gpu_lru();
+        void invalidate_gpu_cell_range(uint32_t start, uint32_t count);
         void lru_move_tail(int32_t s);
         void lru_move_head(int32_t s);
         void invalidate_cell(int32_t c);

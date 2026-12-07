@@ -3548,7 +3548,7 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                                                    __func__, env_idx_type, ggml_type_name(params.type_k));
                                 }
                                 if (qsa_idx_type != GGML_TYPE_COUNT && !params.no_alloc) {
-                                    LLAMA_LOG_INFO("%s: LLAMA_QSA_IDX_TYPE=%s — overriding QSA GPU indexer KV cache type (main KV remains %s/%s)\n",
+                                    LLAMA_LOG_INFO("%s: LLAMA_QSA_IDX_TYPE=%s - overriding QSA GPU indexer KV cache type (main KV remains %s/%s)\n",
                                                    __func__, ggml_type_name(qsa_idx_type), ggml_type_name(params.type_k), ggml_type_name(params.type_v));
                                 }
                             }
@@ -3558,27 +3558,41 @@ llama_memory_i * llama_model::create_memory(const llama_memory_params & params, 
                                     qsa_ram_kv = true;
                                     const char * env_max_u = std::getenv("LLAMA_QSA_RAM_KV_MAX_U");
                                     if (env_max_u && env_max_u[0] != '\0') {
-                                        const unsigned long parsed = std::strtoul(env_max_u, nullptr, 10);
-                                        if (parsed >= 4096 && parsed <= 262144) {
+                                        char * endp = nullptr;
+                                        const unsigned long parsed = std::strtoul(env_max_u, &endp, 10);
+                                        if (endp != env_max_u && *endp == '\0' && parsed >= 4096 && parsed <= 262144) {
                                             qsa_ram_kv_max_u = (uint32_t) GGML_PAD(parsed, 256);
+                                        } else if (!params.no_alloc) {
+                                            LLAMA_LOG_WARN("%s: invalid LLAMA_QSA_RAM_KV_MAX_U='%s' (expected integer in 4096..262144); using default %u\n",
+                                                           __func__, env_max_u, qsa_ram_kv_max_u);
                                         }
                                     }
                                     const char * env_cache_slots = std::getenv("LLAMA_QSA_RAM_KV_CACHE_SLOTS");
                                     if (env_cache_slots && env_cache_slots[0] != '\0') {
-                                        const unsigned long parsed = std::strtoul(env_cache_slots, nullptr, 10);
-                                        if (parsed >= 2560 && parsed <= 65536) {
+                                        char * endp = nullptr;
+                                        const unsigned long parsed = std::strtoul(env_cache_slots, &endp, 10);
+                                        if (endp != env_cache_slots && *endp == '\0' && parsed == 0) {
+                                            qsa_ram_kv_cache_slots = 0;
+                                        } else if (endp != env_cache_slots && *endp == '\0' && parsed >= 2560 && parsed <= 65536) {
                                             qsa_ram_kv_cache_slots = (uint32_t) GGML_PAD(parsed, 256);
+                                        } else if (!params.no_alloc) {
+                                            LLAMA_LOG_WARN("%s: invalid LLAMA_QSA_RAM_KV_CACHE_SLOTS='%s' (expected 0 or integer in 2560..65536); disabling GPU LRU cache\n",
+                                                           __func__, env_cache_slots);
                                         }
                                     }
                                     const char * env_ram_layers = std::getenv("LLAMA_QSA_RAM_KV_LAYERS");
                                     if (env_ram_layers && env_ram_layers[0] != '\0') {
-                                        const unsigned long parsed = std::strtoul(env_ram_layers, nullptr, 10);
-                                        if (parsed > 0 && parsed < hparams.n_layer_all) {
+                                        char * endp = nullptr;
+                                        const unsigned long parsed = std::strtoul(env_ram_layers, &endp, 10);
+                                        if (endp != env_ram_layers && *endp == '\0' && parsed < hparams.n_layer_all) {
                                             qsa_ram_kv_layers = (uint32_t) parsed;
+                                        } else if (!params.no_alloc) {
+                                            LLAMA_LOG_WARN("%s: invalid LLAMA_QSA_RAM_KV_LAYERS='%s' (expected 0..%u); using 0 (all QSA layers)\n",
+                                                           __func__, env_ram_layers, hparams.n_layer_all - 1);
                                         }
                                     }
                                     if (!params.no_alloc) {
-                                        LLAMA_LOG_INFO("%s: LLAMA_QSA_RAM_KV enabled — keeping QSA attention KV in host RAM (layers=%u [0=all], max_u=%u, gpu_cache_slots=%u), indexer & recurrent state on GPU\n",
+                                        LLAMA_LOG_INFO("%s: LLAMA_QSA_RAM_KV enabled - keeping QSA attention KV in host RAM (layers=%u [0=all], max_u=%u, gpu_cache_slots=%u), indexer & recurrent state on GPU\n",
                                                        __func__, qsa_ram_kv_layers, qsa_ram_kv_max_u, qsa_ram_kv_cache_slots);
                                     }
                                 } else if (!params.no_alloc) {

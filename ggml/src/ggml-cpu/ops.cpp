@@ -12139,6 +12139,215 @@ static void ggml_compute_forward_top_k_rows(
     }
 }
 
+// ggml_compute_forward_qsa_kv_cache
+
+void ggml_compute_forward_qsa_kv_cache(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+    if (params->ith != 0) {
+        return;
+    }
+
+    // Mode 1: compact F16 mask builder from plan_rows[n_rows] = n_active
+    if (dst->src[1] == nullptr) {
+        const ggml_tensor * plan_rows = dst->src[0];
+        const uint32_t n_rows   = (uint32_t) ggml_get_op_params_i32(dst, 0);
+        const uint32_t n_active = (uint32_t) ((const int32_t *) plan_rows->data)[n_rows];
+        uint16_t * mask_out     = (uint16_t *) dst->data;
+        for (uint32_t i = 0; i < n_rows; ++i) {
+            mask_out[i] = (i < n_active) ? (uint16_t) 0x0000u : (uint16_t) 0xFC00u;
+        }
+        return;
+    }
+
+    // Mode 0: deterministic LRU planner + host-RAM -> cache miss copier
+    const ggml_tensor * k_ram     = dst->src[0];
+    const ggml_tensor * v_ram     = dst->src[1];
+    const ggml_tensor * k_gpu     = dst->src[2];
+    const ggml_tensor * v_gpu     = dst->src[3];
+    const ggml_tensor * lru_state = dst->src[4];
+    const ggml_tensor * top_k     = dst->src[5];
+    const ggml_tensor * top_score = dst->src[6];
+    const ggml_tensor * pool_idxs = dst->src[7];
+    const ggml_tensor * tail_idxs = dst->src[8];
+    const ggml_tensor * k_idxs    = dst->src[9];
+
+    const uint32_t n_rows        = (uint32_t) ggml_get_op_params_i32(dst, 0);
+    const uint32_t max_rows      = (uint32_t) ggml_get_op_params_i32(dst, 1);
+    const uint32_t n_kv_sentinel = (uint32_t) ggml_get_op_params_i32(dst, 2);
+
+    const uint32_t n_top_pool = (uint32_t) top_k->ne[0];
+    const uint32_t n_pool     = (uint32_t) pool_idxs->ne[1];
+    const uint32_t kpool      = (uint32_t) pool_idxs->ne[0];
+    const uint32_t n_tail     = (uint32_t) tail_idxs->ne[0];
+    const uint32_t n_slots    = (uint32_t) k_gpu->ne[2];
+    const uint32_t kv_cap     = (uint32_t) k_ram->ne[1];
+
+    GGML_ASSERT(n_rows > 0 && n_rows <= 4096u);
+    GGML_ASSERT(k_ram->nb[1] == k_gpu->nb[2] && v_ram->nb[1] == v_gpu->nb[2]);
+
+    const int32_t * top_k_data     = (const int32_t *) top_k->data;
+    const float   * top_score_data = (const float   *) top_score->data;
+    const int32_t * pool_idxs_data = (const int32_t *) pool_idxs->data;
+    const int32_t * tail_idxs_data = (const int32_t *) tail_idxs->data;
+    int32_t       * state          = (int32_t       *) lru_state->data;
+    int32_t       * plan_rows      = (int32_t       *) dst->data;
+
+    const uint32_t off_miss       = 8u;
+    const uint32_t off_slot_kv    = off_miss + 2u * max_rows;
+    const uint32_t off_slot_step  = off_slot_kv + n_slots;
+    const uint32_t off_kv_to_slot = off_slot_step + n_slots;
+
+    // Step 0: advance step counter and invalidate newly written cell if previously cached
+    const uint32_t cur_step = (uint32_t) state[0] + 1u;
+    state[0] = (int32_t) cur_step;
+
+    const int32_t new_kv = (k_idxs->type == GGML_TYPE_I64)
+        ? (int32_t) ((const int64_t *) k_idxs->data)[0]
+        : ((const int32_t *) k_idxs->data)[0];
+    if (new_kv >= 0 && (uint32_t) new_kv < kv_cap) {
+        const int32_t old_slot = state[off_kv_to_slot + (uint32_t) new_kv];
+        if (old_slot >= 0 && (uint32_t) old_slot < n_slots) {
+            state[off_kv_to_slot + (uint32_t) new_kv]   = -1;
+            state[off_slot_kv    + (uint32_t) old_slot] = -1;
+            state[off_slot_step  + (uint32_t) old_slot] = 0;
+        }
+    }
+
+    // Step 1: deterministic gather of active KV cells
+    auto is_live = [](const float sc) -> bool {
+        uint32_t bits = 0;
+        memcpy(&bits, &sc, sizeof(bits));
+        return bits != 0xFF800000u && (bits & 0x7FFFFFFFu) <= 0x7F800000u;
+    };
+
+    const uint32_t n_pool_elems = n_top_pool * kpool;
+    const uint32_t n_sel_raw    = n_pool_elems + n_tail;
+    const uint32_t n_sel        = n_sel_raw < 4096u ? n_sel_raw : 4096u;
+
+    int32_t  active_kv[4096];
+    uint32_t n_active = 0u;
+    for (uint32_t idx = 0u; idx < n_sel; ++idx) {
+        int32_t kv = -1;
+        if (idx < n_pool_elems) {
+            const uint32_t p_i = idx / kpool;
+            const uint32_t m   = idx - p_i * kpool;
+            const int32_t  p   = top_k_data[p_i];
+            const float    sc  = top_score_data[p_i];
+            if (p >= 0 && (uint32_t) p < n_pool && is_live(sc)) {
+                const int32_t c = pool_idxs_data[(uint32_t) p * kpool + m];
+                if (c >= 0 && (uint32_t) c < n_kv_sentinel && (uint32_t) c < kv_cap) {
+                    kv = c;
+                }
+            }
+        } else {
+            const int32_t c = tail_idxs_data[idx - n_pool_elems];
+            if (c >= 0 && (uint32_t) c < n_kv_sentinel && (uint32_t) c < kv_cap) {
+                kv = c;
+            }
+        }
+        if (kv >= 0 && n_active < n_rows) {
+            active_kv[n_active++] = kv;
+        }
+    }
+
+    // Step 2: hit lookup + miss compaction
+    uint32_t miss_list[4096];
+    uint32_t n_miss = 0u;
+    for (uint32_t i = 0u; i < n_active; ++i) {
+        const int32_t kv   = active_kv[i];
+        const int32_t slot = state[off_kv_to_slot + (uint32_t) kv];
+        if (slot >= 0 && (uint32_t) slot < n_slots) {
+            state[off_slot_step + (uint32_t) slot] = (int32_t) cur_step;
+            plan_rows[i] = slot;
+        } else {
+            miss_list[n_miss++] = i;
+        }
+    }
+
+    // Step 3: deterministic second-chance clock eviction over misses only
+    uint32_t hand = (uint32_t) state[1];
+    if (hand >= n_slots) {
+        hand = 0u;
+    }
+    const uint32_t hot_floor = (cur_step > 1u) ? (cur_step - 1u) : 0u;
+    uint32_t actual_miss = 0u;
+
+    for (uint32_t m = 0u; m < n_miss; ++m) {
+        const uint32_t i  = miss_list[m];
+        const int32_t  kv = active_kv[i];
+
+        const int32_t existing = state[off_kv_to_slot + (uint32_t) kv];
+        if (existing >= 0 && (uint32_t) existing < n_slots) {
+            state[off_slot_step + (uint32_t) existing] = (int32_t) cur_step;
+            plan_rows[i] = existing;
+            continue;
+        }
+
+        uint32_t slot    = hand;
+        uint32_t scanned = 0u;
+        while (scanned < 2u * n_slots) {
+            const uint32_t st = (uint32_t) state[off_slot_step + slot];
+            if (st != cur_step) {
+                if (st == 0u || st < hot_floor || scanned >= n_slots) {
+                    break;
+                }
+                state[off_slot_step + slot] = (int32_t) (hot_floor - 1u);
+            }
+            slot++;
+            if (slot >= n_slots) {
+                slot = 0u;
+            }
+            scanned++;
+        }
+        hand = slot + 1u;
+        if (hand >= n_slots) {
+            hand = 0u;
+        }
+
+        const int32_t old_kv = state[off_slot_kv + slot];
+        if (old_kv >= 0 && (uint32_t) old_kv < kv_cap && state[off_kv_to_slot + (uint32_t) old_kv] == (int32_t) slot) {
+            state[off_kv_to_slot + (uint32_t) old_kv] = -1;
+        }
+        state[off_slot_kv    + slot]          = kv;
+        state[off_slot_step  + slot]          = (int32_t) cur_step;
+        state[off_kv_to_slot + (uint32_t) kv] = (int32_t) slot;
+        plan_rows[i]                          = (int32_t) slot;
+
+        state[off_miss + 2u * actual_miss + 0u] = kv;
+        state[off_miss + 2u * actual_miss + 1u] = (int32_t) slot;
+        actual_miss++;
+    }
+
+    state[1] = (int32_t) hand;
+    state[2] = (int32_t) actual_miss;
+    state[3] = (int32_t) n_active;
+    state[4] = state[4] + 1;
+    state[5] = state[5] + (int32_t) (n_active - actual_miss);
+    state[6] = state[6] + (int32_t) actual_miss;
+    plan_rows[n_rows] = (int32_t) n_active;
+
+    // Step 4: zero-pad unused row slots to slot 0
+    for (uint32_t i = n_active; i < n_rows; ++i) {
+        plan_rows[i] = 0;
+    }
+
+    // Step 5: copy missed K and V rows into cache slots
+    const size_t row_bytes_k = k_ram->nb[1];
+    const size_t row_bytes_v = v_ram->nb[1];
+    const uint8_t * ram_k_base = (const uint8_t *) k_ram->data;
+    const uint8_t * ram_v_base = (const uint8_t *) v_ram->data;
+    uint8_t       * gpu_k_base = (uint8_t       *) k_gpu->data;
+    uint8_t       * gpu_v_base = (uint8_t       *) v_gpu->data;
+
+    for (uint32_t m = 0u; m < actual_miss; ++m) {
+        const size_t src_kv   = (size_t) (uint32_t) state[off_miss + 2u * m + 0u];
+        const size_t dst_slot = (size_t) (uint32_t) state[off_miss + 2u * m + 1u];
+        memcpy(gpu_k_base + dst_slot * row_bytes_k, ram_k_base + src_kv * row_bytes_k, row_bytes_k);
+        memcpy(gpu_v_base + dst_slot * row_bytes_v, ram_v_base + src_kv * row_bytes_v, row_bytes_v);
+    }
+}
+
 // ggml_compute_forward_rwkv_wkv7
 
 static void ggml_compute_forward_rwkv_wkv7_f32(

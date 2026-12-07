@@ -12143,6 +12143,240 @@ struct test_top_k_rows : public test_top_k_mask {
     }
 };
 
+// GGML_OP_QSA_KV_CACHE (Mode 0: planner + miss copier, checking plan_rows, k_gpu, v_gpu, and lru_state bit-for-bit)
+struct test_qsa_kv_cache : public test_case {
+    const ggml_type type_k;
+    const ggml_type type_v;
+    const int64_t   head_dim;
+    const int64_t   n_head_kv;
+    const int64_t   kv_cap;
+    const int64_t   n_slots;
+    const int64_t   n_rows;
+    const int64_t   kpool;
+    const int64_t   n_pool;
+    const int64_t   n_top_pool;
+    const int64_t   n_tail;
+    const bool      warm_full; // pre-populate full cache to exercise second-chance eviction & wrap-around
+
+    std::string vars() override {
+        return VARS_TO_STR12(type_k, type_v, head_dim, n_head_kv, kv_cap, n_slots, n_rows, kpool, n_pool, n_top_pool, n_tail, warm_full);
+    }
+
+    double max_err() override {
+        return 0.0;
+    }
+
+    double err(const float * a, const float * b, size_t n) override {
+        double res = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            res = std::max(res, (double) fabsf(a[i] - b[i]));
+        }
+        return res;
+    }
+
+    test_qsa_kv_cache(
+            ggml_type type_k = GGML_TYPE_Q8_0, ggml_type type_v = GGML_TYPE_Q4_0,
+            int64_t head_dim = 256, int64_t n_head_kv = 2,
+            int64_t kv_cap = 1024, int64_t n_slots = 512, int64_t n_rows = 256,
+            int64_t kpool = 4, int64_t n_pool = 256, int64_t n_top_pool = 64, int64_t n_tail = 3,
+            bool warm_full = true)
+        : type_k(type_k), type_v(type_v), head_dim(head_dim), n_head_kv(n_head_kv),
+          kv_cap(kv_cap), n_slots(n_slots), n_rows(n_rows),
+          kpool(kpool), n_pool(n_pool), n_top_pool(n_top_pool), n_tail(n_tail),
+          warm_full(warm_full) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * k_ram     = ggml_new_tensor_3d(ctx, type_k, head_dim * n_head_kv, kv_cap, 1);
+        ggml_tensor * v_ram     = ggml_new_tensor_3d(ctx, type_v, head_dim * n_head_kv, kv_cap, 1);
+        ggml_tensor * k_gpu     = ggml_new_tensor_4d(ctx, type_k, head_dim, n_head_kv, n_slots, 1);
+        ggml_tensor * v_gpu     = ggml_new_tensor_4d(ctx, type_v, head_dim, n_head_kv, n_slots, 1);
+        const int64_t lru_ne    = 8 + 2 * n_rows + 2 * n_slots + kv_cap;
+        ggml_tensor * lru_state = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, lru_ne);
+        ggml_tensor * top_k     = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_top_pool, 1);
+        ggml_tensor * top_score = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, 1, n_top_pool, 1);
+        ggml_tensor * pool_idxs = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, kpool, n_pool);
+        ggml_tensor * tail_idxs = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_tail, 1);
+        ggml_tensor * k_idxs    = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, 1);
+
+        ggml_set_name(k_ram,     "k_ram");
+        ggml_set_name(v_ram,     "v_ram");
+        ggml_set_name(k_gpu,     "k_gpu");
+        ggml_set_name(v_gpu,     "v_gpu");
+        ggml_set_name(lru_state, "lru_state");
+        ggml_set_name(top_k,     "top_k");
+        ggml_set_name(top_score, "top_score");
+        ggml_set_name(pool_idxs, "pool_idxs");
+        ggml_set_name(tail_idxs, "tail_idxs");
+        ggml_set_name(k_idxs,    "k_idxs");
+
+        ggml_tensor * out = ggml_qsa_kv_cache(
+            ctx, k_ram, v_ram, k_gpu, v_gpu, lru_state,
+            top_k, top_score, pool_idxs, tail_idxs, k_idxs,
+            n_rows, n_rows, kv_cap - 4);
+        ggml_set_name(out, "plan_rows");
+
+        // Compare mutated in-place state and copied KV rows byte-for-byte against CPU reference
+        if (mode == MODE_TEST) {
+            sentinels.push_back(k_gpu);
+            sentinels.push_back(v_gpu);
+            sentinels.push_back(lru_state);
+        }
+
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        std::mt19937 gen(0x515341 + (uint32_t) warm_full * 97u + (uint32_t) n_slots);
+        const int32_t sentinel = (int32_t) (kv_cap - 4);
+
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "lru_state") == 0) {
+                const size_t off_miss       = 8;
+                const size_t off_slot_kv    = off_miss + 2 * (size_t) n_rows;
+                const size_t off_slot_step  = off_slot_kv + (size_t) n_slots;
+                const size_t off_kv_to_slot = off_slot_step + (size_t) n_slots;
+                std::vector<int32_t> st(ggml_nelements(t), 0);
+                std::fill(st.begin() + off_slot_kv,    st.begin() + off_slot_step, -1);
+                std::fill(st.begin() + off_kv_to_slot, st.end(),                   -1);
+                if (warm_full) {
+                    // Populate every slot with mix of hot (step=5), cold (step=2), and free/stale slots;
+                    // place clock hand near wrap-around to exercise wrap & second-chance demotion.
+                    st[0] = 5;
+                    st[1] = (int32_t) (n_slots - 3);
+                    st[4] = 5;
+                    st[5] = 100;
+                    st[6] = 20;
+                    for (int64_t s = 0; s < n_slots; ++s) {
+                        const int32_t kv = (int32_t) ((s * 3) % (sentinel - 8));
+                        if (st[off_kv_to_slot + kv] < 0) {
+                            st[off_slot_kv + s]     = kv;
+                            st[off_slot_step + s]   = (s % 3 == 0) ? 5 : ((s % 3 == 1) ? 2 : 0);
+                            st[off_kv_to_slot + kv] = (int32_t) s;
+                        }
+                    }
+                    // Also inject a stale slot_kv whose kv_to_slot points elsewhere to verify safe eviction guard
+                    if (n_slots >= 4) {
+                        st[off_slot_kv + (n_slots - 2)]   = 0;
+                        st[off_slot_step + (n_slots - 2)] = 1;
+                    }
+                }
+                ggml_backend_tensor_set(t, st.data(), 0, st.size() * sizeof(int32_t));
+            } else if (strcmp(t->name, "pool_idxs") == 0) {
+                std::vector<int32_t> data(ggml_nelements(t));
+                for (int64_t p = 0; p < n_pool; ++p) {
+                    for (int64_t m = 0; m < kpool; ++m) {
+                        int32_t c = (int32_t) ((p * kpool + m) % kv_cap);
+                        if (p == n_pool - 1 && m == kpool - 1) {
+                            c = sentinel; // sentinel filtered out
+                        } else if (p == 2 && m == 1) {
+                            c = -1; // negative filtered out
+                        }
+                        data[p * kpool + m] = c;
+                    }
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(int32_t));
+            } else if (strcmp(t->name, "top_k") == 0) {
+                std::vector<int32_t> data(n_top_pool);
+                std::uniform_int_distribution<int32_t> dist(0, (int32_t) n_pool - 1);
+                for (int64_t i = 0; i < n_top_pool; ++i) {
+                    if (i == 0) {
+                        data[i] = 0;
+                    } else if (i == 1) {
+                        data[i] = 0; // intentional duplicate pool to test miss deduplication
+                    } else if (i == 5) {
+                        data[i] = -1; // out of range
+                    } else if (i == 6) {
+                        data[i] = (int32_t) n_pool; // out of range
+                    } else {
+                        data[i] = dist(gen);
+                    }
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(int32_t));
+            } else if (strcmp(t->name, "top_score") == 0) {
+                std::vector<float> data(n_top_pool);
+                std::uniform_real_distribution<float> dist(-2.0f, 5.0f);
+                for (int64_t i = 0; i < n_top_pool; ++i) {
+                    if (i % 13 == 3) {
+                        data[i] = -INFINITY;
+                    } else if (i % 17 == 7) {
+                        data[i] = std::numeric_limits<float>::quiet_NaN();
+                    } else {
+                        data[i] = dist(gen);
+                    }
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(float));
+            } else if (strcmp(t->name, "tail_idxs") == 0) {
+                std::vector<int32_t> data(n_tail);
+                for (int64_t i = 0; i < n_tail; ++i) {
+                    // Mix a duplicate of cell 0, a fresh uncached cell, and the sentinel
+                    if (i == 0) {
+                        data[i] = 0;
+                    } else if (i == n_tail - 1) {
+                        data[i] = sentinel;
+                    } else {
+                        data[i] = (int32_t) (sentinel - 1 - i);
+                    }
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(int32_t));
+            } else if (strcmp(t->name, "k_idxs") == 0) {
+                // Invalidate cell 3 (which is cached in slot 1 when warm_full=true)
+                int64_t v = warm_full ? 3 : 0;
+                ggml_backend_tensor_set(t, &v, 0, sizeof(int64_t));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
+// GGML_OP_QSA_KV_CACHE (Mode 1: compact F16 kv_rows mask builder)
+struct test_qsa_kv_mask : public test_case {
+    const int64_t n_rows;
+    const int32_t n_active;
+
+    std::string vars() override {
+        return VARS_TO_STR2(n_rows, n_active);
+    }
+
+    double max_err() override {
+        return 0.0;
+    }
+
+    double err(const float * a, const float * b, size_t n) override {
+        double res = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            if (std::isfinite(a[i]) && std::isfinite(b[i])) {
+                res = std::max(res, (double) fabsf(a[i] - b[i]));
+            }
+        }
+        return res;
+    }
+
+    test_qsa_kv_mask(int64_t n_rows = 256, int32_t n_active = 137)
+        : n_rows(n_rows), n_active(n_active) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * plan_rows = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, n_rows + 1, 1);
+        ggml_set_name(plan_rows, "plan_rows");
+
+        ggml_tensor * out = ggml_qsa_kv_mask(ctx, plan_rows, n_rows);
+        ggml_set_name(out, "mask_out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (strcmp(t->name, "plan_rows") == 0) {
+                std::vector<int32_t> data(n_rows + 1, 0);
+                data[n_rows] = n_active;
+                ggml_backend_tensor_set(t, data.data(), 0, data.size() * sizeof(int32_t));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // Deserializable generic test case
 struct input_tensor {
     ggml_type type;
@@ -13127,6 +13361,15 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
         test_cases.emplace_back(new test_top_k_rows(type, 32768, 4, 8192, 512, 3, true, 16, 1, 232, true, 8));
         test_cases.emplace_back(new test_top_k_rows(type, 32768, 4, 8192, 512, 3, true, 21, 1, 232, true, 8));
     }
+
+    // QSA host-RAM GPU-LRU cache planner + miss copier (Mode 0) and compact F16 mask builder (Mode 1)
+    test_cases.emplace_back(new test_qsa_kv_cache(GGML_TYPE_F16,  GGML_TYPE_F16,  256, 2, 1024, 512,  256,  4, 256, 64,  3, false));
+    test_cases.emplace_back(new test_qsa_kv_cache(GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, 256, 2, 1024, 512,  256,  4, 256, 64,  3, true));
+    test_cases.emplace_back(new test_qsa_kv_cache(GGML_TYPE_Q8_0, GGML_TYPE_Q4_0, 256, 2, 8192, 4096, 2304, 4, 2048, 512, 3, true));
+    test_cases.emplace_back(new test_qsa_kv_mask(256, 0));
+    test_cases.emplace_back(new test_qsa_kv_mask(256, 137));
+    test_cases.emplace_back(new test_qsa_kv_mask(2304, 2051));
+    test_cases.emplace_back(new test_qsa_kv_mask(2304, 2304));
 
     // glu ops
     for (ggml_type type : {GGML_TYPE_F16, GGML_TYPE_F32, GGML_TYPE_BF16}) {

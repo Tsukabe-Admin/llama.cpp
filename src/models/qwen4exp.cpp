@@ -1847,26 +1847,26 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa_ram_kv(
     ggml_tensor * kv_rows_fa = nullptr;
     int64_t       n_kv_hint  = 0;
 
-    if (gpu_cache_layer != nullptr && gpu_cache_layer->vk_gpu_lru &&
+    if (gpu_cache_layer != nullptr && gpu_cache_layer->gpu_lru &&
         gpu_cache_layer->k != nullptr && gpu_cache_layer->v != nullptr &&
-        gpu_cache_layer->ram_k_vk != nullptr && gpu_cache_layer->ram_v_vk != nullptr &&
+        gpu_cache_layer->ram_k_dev != nullptr && gpu_cache_layer->ram_v_dev != nullptr &&
         gpu_cache_layer->gpu_lru_state != nullptr) {
-        // Zero-split GPU decode path (Vulkan/CUDA): store K/V into host-imported DDR5 RAM on GPU,
+        // Zero-split GPU decode path (CUDA/Vulkan): store K/V into host-imported system RAM on GPU,
         // update VRAM working-set cache + copy only misses directly on GPU, then run indirect kv_rows FA.
         const int64_t n_slots = (int64_t) gpu_cache_layer->n_slots;
         const int64_t n_rows  = GGML_PAD(std::max<int64_t>(std::min<int64_t>(ram_plan.n_kv_raw, ram_plan.n_sel), 1), 256);
 
         ggml_tensor * k_cur_2d = ggml_view_2d(ctx0, k_cur, n_embd_head_k * n_kv_heads, n_tokens, k_cur->nb[2], 0);
         ggml_tensor * v_cur_2d = ggml_view_2d(ctx0, v_cur, n_embd_head_v * n_kv_heads, n_tokens, v_cur->nb[2], 0);
-        ggml_tensor * k_cpy_vk = ggml_set_rows(ctx0, gpu_cache_layer->ram_k_vk, k_cur_2d, k_idxs);
-        ggml_tensor * v_cpy_vk = ggml_set_rows(ctx0, gpu_cache_layer->ram_v_vk, v_cur_2d, v_idxs);
-        ggml_build_forward_expand(gf, k_cpy_vk);
-        ggml_build_forward_expand(gf, v_cpy_vk);
+        ggml_tensor * k_cpy_dev = ggml_set_rows(ctx0, gpu_cache_layer->ram_k_dev, k_cur_2d, k_idxs);
+        ggml_tensor * v_cpy_dev = ggml_set_rows(ctx0, gpu_cache_layer->ram_v_dev, v_cur_2d, v_idxs);
+        ggml_build_forward_expand(gf, k_cpy_dev);
+        ggml_build_forward_expand(gf, v_cpy_dev);
 
         ggml_tensor * plan_rows = ggml_qsa_kv_cache(
             ctx0,
-            k_cpy_vk,
-            v_cpy_vk,
+            k_cpy_dev,
+            v_cpy_dev,
             gpu_cache_layer->k,
             gpu_cache_layer->v,
             gpu_cache_layer->gpu_lru_state,
@@ -1878,7 +1878,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa_ram_kv(
             n_rows,
             (int64_t) gpu_cache_layer->max_rows,
             ram_plan.n_kv_raw);
-        cb(plan_rows, "qsa_ram_cache_rows_plan_vk", il);
+        cb(plan_rows, "qsa_ram_cache_rows_plan_gpu", il);
 
         kv_rows_fa = ggml_view_2d(ctx0, plan_rows, n_rows, 1, (size_t) n_rows * sizeof(int32_t), 0);
         cb(kv_rows_fa, "qsa_ram_cache_kv_rows", il);
@@ -1894,7 +1894,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa_ram_kv(
             gpu_cache_layer->v->nb[1], gpu_cache_layer->v->nb[2], gpu_cache_layer->v->nb[3], 0);
         n_kv_hint = std::min<int64_t>(ram_plan.n_sel, n_rows);
     } else if (gpu_cache_layer != nullptr && gpu_cache_layer->k != nullptr && gpu_cache_layer->v != nullptr) {
-        // CPU-managed GPU LRU fallback path (LLAMA_QSA_RAM_KV_GPU_LRU=0 or non-Vulkan backend)
+        // CPU-managed GPU LRU fallback path (LLAMA_QSA_RAM_KV_GPU_LRU=0 or backends without host-pointer import)
         ggml_tensor * k_cpy = mctx_cur->cpy_k(ctx0, k_cur, k_idxs, il);
         ggml_tensor * v_cpy = mctx_cur->cpy_v(ctx0, v_cur, v_idxs, il);
         ggml_build_forward_expand(gf, k_cpy);
@@ -2069,7 +2069,7 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa_ram_kv(
         n_kv_hint = std::min<int64_t>(ram_plan.n_sel, u_max);
     }
 
-    // Run FlashAttention on the fastest-PCIe GPU (with indirect kv_rows when GPU working-set LRU is active)
+    // Run FlashAttention on GPU (with indirect kv_rows when GPU working-set LRU is active)
     ggml_tensor * cur = build_attn_mha(q_cur, k_fa, v_fa, mask_fa, kv_rows_fa, nullptr, nullptr, nullptr, nullptr, n_kv_hint, kq_scale, il);
     {
         ggml_tensor * fa = cur;

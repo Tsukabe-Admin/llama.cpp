@@ -2265,7 +2265,7 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             } break;
         case GGML_OP_QSA_KV_CACHE:
             {
-                GGML_ABORT("GGML_OP_QSA_KV_CACHE is GPU-only");
+                ggml_compute_forward_qsa_kv_cache(params, tensor);
             } break;
         case GGML_OP_MAP_CUSTOM1:
             {

@@ -117,20 +117,29 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         gpu_kv_by_layer.assign(n_layer_all, nullptr);
 
         // LLAMA_QSA_RAM_KV_FA_GPU:
-        //   "auto" (or -2): decode LRU on each layer's local GPU, shared prefill staging on GPU 0 (PCIe x16)
-        //   >= 0 (default 0): pin both decode LRU and prefill staging to that GPU index
+        //   "auto" (or -2, default): decode LRU on each layer's local GPU, shared prefill staging on GPU 0
+        //   >= 0: pin both decode LRU and prefill staging to that GPU index
         //   -1: keep both decode LRU and prefill on each layer's local GPU
         int  fa_gpu_idx = 0;
-        bool fa_auto    = false;
+        bool fa_auto    = true;
         if (const char * env_fa = std::getenv("LLAMA_QSA_RAM_KV_FA_GPU"); env_fa != nullptr && env_fa[0] != '\0') {
             if (std::strcmp(env_fa, "auto") == 0) {
                 fa_auto    = true;
                 fa_gpu_idx = 0;
             } else {
-                fa_gpu_idx = std::atoi(env_fa);
-                if (fa_gpu_idx == -2) {
-                    fa_auto    = true;
-                    fa_gpu_idx = 0;
+                char * endp = nullptr;
+                const long parsed = std::strtol(env_fa, &endp, 10);
+                if (endp != env_fa && *endp == '\0' && parsed >= -2 && parsed <= 1024) {
+                    if (parsed == -2) {
+                        fa_auto    = true;
+                        fa_gpu_idx = 0;
+                    } else {
+                        fa_auto    = false;
+                        fa_gpu_idx = (int) parsed;
+                    }
+                } else if (!no_alloc) {
+                    LLAMA_LOG_WARN("%s: invalid LLAMA_QSA_RAM_KV_FA_GPU='%s' (expected 'auto', -1, or GPU index >= 0); using 'auto'\n",
+                                   __func__, env_fa);
                 }
             }
         }
@@ -150,15 +159,15 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
         }
         ggml_backend_dev_t lru_pinned_dev = fa_auto ? nullptr : pinned_dev;
 
-        // LLAMA_QSA_RAM_KV_GPU_LRU (default 1): zero-split GPU-LRU (Vulkan/CUDA) reading host-imported DDR5 RAM KV directly
-        const bool want_vk_gpu_lru = []() {
+        // LLAMA_QSA_RAM_KV_GPU_LRU (default 1): zero-split GPU-LRU (CUDA/Vulkan) reading host-imported RAM KV directly
+        const bool want_gpu_lru = []() {
             const char * env = std::getenv("LLAMA_QSA_RAM_KV_GPU_LRU");
             return env == nullptr || env[0] == '\0' || std::strcmp(env, "0") != 0;
         }();
-        const uint32_t max_rows_vk = GGML_PAD(
+        const uint32_t max_rows_gpu = GGML_PAD(
             std::max<uint32_t>(1u, model.hparams.indexer_top_k + (model.hparams.indexer_kpool > 0 ? model.hparams.indexer_kpool : 1u)),
             256u);
-        const bool can_size_vk_lru = want_vk_gpu_lru && this->ram_kv_cache_slots >= max_rows_vk && max_rows_vk <= 4096u;
+        const bool can_size_gpu_lru = want_gpu_lru && this->ram_kv_cache_slots >= max_rows_gpu && max_rows_gpu <= 4096u;
 
         std::map<ggml_backend_buffer_type_t, ggml_context_ptr> ctx_map;
         auto get_ctx = [&](ggml_backend_buffer_type_t buft) -> ggml_context * {
@@ -197,7 +206,12 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
             }
 
             if (this->ram_kv_cache_slots > 0) {
-                ggml_backend_dev_t dev = lru_pinned_dev ? lru_pinned_dev : model.dev_layer(il);
+                ggml_backend_dev_t layer_dev = model.dev_layer(il);
+                ggml_backend_dev_t dev = lru_pinned_dev ? lru_pinned_dev
+                    : (layer_dev && ggml_backend_dev_type(layer_dev) == GGML_BACKEND_DEVICE_TYPE_GPU ? layer_dev : pinned_dev);
+                if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
+                    continue;
+                }
                 ggml_backend_buffer_type_t buft = ggml_backend_dev_buffer_type(dev);
                 ggml_context * ctx = get_ctx(buft);
 
@@ -213,9 +227,9 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
                 layer->v = ggml_new_tensor_4d(ctx, type_v, n_embd_head_v, n_head_kv, this->ram_kv_cache_slots, 1);
                 ggml_format_name(layer->k, "qsa_gpu_cache_k_l%u", il);
                 ggml_format_name(layer->v, "qsa_gpu_cache_v_l%u", il);
-                if (can_size_vk_lru) {
-                    layer->max_rows = max_rows_vk;
-                    const int64_t lru_state_ne = 8 + 2 * (int64_t) max_rows_vk + 2 * (int64_t) this->ram_kv_cache_slots + (int64_t) kv_size;
+                if (can_size_gpu_lru) {
+                    layer->max_rows = max_rows_gpu;
+                    const int64_t lru_state_ne = 8 + 2 * (int64_t) max_rows_gpu + 2 * (int64_t) this->ram_kv_cache_slots + (int64_t) kv_size;
                     layer->gpu_lru_state = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, lru_state_ne);
                     ggml_format_name(layer->gpu_lru_state, "qsa_gpu_lru_state_l%u", il);
                 }
@@ -240,8 +254,8 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
             ggml_set_name(gpu_prefill_v, "qsa_gpu_prefill_v");
         }
 
-        size_t vk_lru_enabled_layers = 0;
-        if (!no_alloc && can_size_vk_lru) {
+        size_t gpu_lru_enabled_layers = 0;
+        if (!no_alloc && can_size_gpu_lru) {
             for (auto & layer : gpu_kv_layers) {
                 ggml_tensor * k_host = get_mem_attn()->get_k_storage(layer->il);
                 ggml_tensor * v_host = get_mem_attn()->get_v_storage(layer->il);
@@ -254,39 +268,44 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
                 if (!host_base || ((uintptr_t) host_base & 4095u) != 0 || (host_size & 4095u) != 0) {
                     continue;
                 }
-                ggml_backend_dev_t dev = lru_pinned_dev ? lru_pinned_dev : model.dev_layer(layer->il);
-                ggml_backend_buffer_t hvk = ggml_backend_dev_buffer_from_host_ptr(dev, host_base, host_size, host_size);
-                if (!hvk) {
+                ggml_backend_dev_t layer_dev = model.dev_layer(layer->il);
+                ggml_backend_dev_t dev = lru_pinned_dev ? lru_pinned_dev
+                    : (layer_dev && ggml_backend_dev_type(layer_dev) == GGML_BACKEND_DEVICE_TYPE_GPU ? layer_dev : pinned_dev);
+                if (!dev || ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_GPU) {
                     continue;
                 }
-                layer->host_vk_buf.reset(hvk);
+                ggml_backend_buffer_t hdev = ggml_backend_dev_buffer_from_host_ptr(dev, host_base, host_size, host_size);
+                if (!hdev) {
+                    continue;
+                }
+                layer->host_dev_buf.reset(hdev);
 
                 ggml_init_params hp = {
                     /*.mem_size   =*/ 8 * ggml_tensor_overhead(),
                     /*.mem_buffer =*/ nullptr,
                     /*.no_alloc   =*/ true,
                 };
-                layer->host_vk_ctx.reset(ggml_init(hp));
-                if (!layer->host_vk_ctx) {
-                    layer->host_vk_buf.reset();
+                layer->host_dev_ctx.reset(ggml_init(hp));
+                if (!layer->host_dev_ctx) {
+                    layer->host_dev_buf.reset();
                     continue;
                 }
 
-                layer->ram_k_vk = ggml_new_tensor_3d(layer->host_vk_ctx.get(), k_host->type, k_host->ne[0], k_host->ne[1], k_host->ne[2]);
-                layer->ram_v_vk = ggml_new_tensor_3d(layer->host_vk_ctx.get(), v_host->type, v_host->ne[0], v_host->ne[1], v_host->ne[2]);
-                ggml_format_name(layer->ram_k_vk, "qsa_ram_k_vk_l%d", layer->il);
-                ggml_format_name(layer->ram_v_vk, "qsa_ram_v_vk_l%d", layer->il);
+                layer->ram_k_dev = ggml_new_tensor_3d(layer->host_dev_ctx.get(), k_host->type, k_host->ne[0], k_host->ne[1], k_host->ne[2]);
+                layer->ram_v_dev = ggml_new_tensor_3d(layer->host_dev_ctx.get(), v_host->type, v_host->ne[0], v_host->ne[1], v_host->ne[2]);
+                ggml_format_name(layer->ram_k_dev, "qsa_ram_k_dev_l%d", layer->il);
+                ggml_format_name(layer->ram_v_dev, "qsa_ram_v_dev_l%d", layer->il);
 
                 const size_t k_off = (const uint8_t *) k_host->data - (const uint8_t *) host_base;
                 const size_t v_off = (const uint8_t *) v_host->data - (const uint8_t *) host_base;
-                uint8_t * vk_base  = (uint8_t *) ggml_backend_buffer_get_base(hvk);
-                layer->ram_k_vk->buffer = hvk;
-                layer->ram_k_vk->data   = vk_base + k_off;
-                layer->ram_v_vk->buffer = hvk;
-                layer->ram_v_vk->data   = vk_base + v_off;
+                uint8_t * dev_base = (uint8_t *) ggml_backend_buffer_get_base(hdev);
+                layer->ram_k_dev->buffer = hdev;
+                layer->ram_k_dev->data   = dev_base + k_off;
+                layer->ram_v_dev->buffer = hdev;
+                layer->ram_v_dev->data   = dev_base + v_off;
 
-                layer->vk_gpu_lru = true;
-                ++vk_lru_enabled_layers;
+                layer->gpu_lru = true;
+                ++gpu_lru_enabled_layers;
             }
         }
 
@@ -299,13 +318,13 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
                                this->ram_kv_cache_slots, gpu_kv_layers.size(),
                                gpu_prefill_k ? (uint32_t) gpu_prefill_k->ne[2] : 0u,
                                fa_auto ? "auto" : (pinned_dev ? "pinned" : "local"),
-                               vk_lru_enabled_layers, gpu_kv_layers.size());
+                               gpu_lru_enabled_layers, gpu_kv_layers.size());
             }
         }
-        if (!no_alloc && vk_lru_enabled_layers > 0) {
+        if (!no_alloc && gpu_lru_enabled_layers > 0) {
             for (auto & layer : gpu_kv_layers) {
-                if (layer->vk_gpu_lru) {
-                    layer->init_vk_lru();
+                if (layer->gpu_lru) {
+                    layer->init_gpu_lru();
                 }
             }
         }
@@ -343,7 +362,7 @@ void llama_memory_hybrid_idx::qsa_gpu_kv_layer::reset_lru() {
     lru_tail = n_slots > 0 ? (int32_t) (n_slots - 1) : -1;
 }
 
-void llama_memory_hybrid_idx::qsa_gpu_kv_layer::init_vk_lru() {
+void llama_memory_hybrid_idx::qsa_gpu_kv_layer::init_gpu_lru() {
     if (!gpu_lru_state || !gpu_lru_state->buffer) {
         return;
     }
@@ -356,11 +375,11 @@ void llama_memory_hybrid_idx::qsa_gpu_kv_layer::init_vk_lru() {
     ggml_backend_tensor_memset(gpu_lru_state, 0xFF, off_slot_kv * sizeof(int32_t), (size_t) n_slots * sizeof(int32_t));
     ggml_backend_tensor_memset(gpu_lru_state, 0x00, off_slot_step * sizeof(int32_t), (size_t) n_slots * sizeof(int32_t));
     ggml_backend_tensor_memset(gpu_lru_state, 0xFF, off_kv_to_slot * sizeof(int32_t), (size_t) kv_size * sizeof(int32_t));
-    vk_clean = true;
+    gpu_lru_clean = true;
 }
 
-void llama_memory_hybrid_idx::qsa_gpu_kv_layer::reset_vk_lru() {
-    if (!vk_gpu_lru || !gpu_lru_state || !gpu_lru_state->buffer || vk_clean) {
+void llama_memory_hybrid_idx::qsa_gpu_kv_layer::reset_gpu_lru() {
+    if (!gpu_lru || !gpu_lru_state || !gpu_lru_state->buffer || gpu_lru_clean) {
         return;
     }
     const size_t off_miss       = 8;
@@ -373,11 +392,11 @@ void llama_memory_hybrid_idx::qsa_gpu_kv_layer::reset_vk_lru() {
     ggml_backend_tensor_memset(gpu_lru_state, 0xFF, off_slot_kv * sizeof(int32_t), (size_t) n_slots * sizeof(int32_t));
     ggml_backend_tensor_memset(gpu_lru_state, 0x00, off_slot_step * sizeof(int32_t), (size_t) n_slots * sizeof(int32_t));
     ggml_backend_tensor_memset(gpu_lru_state, 0xFF, off_kv_to_slot * sizeof(int32_t), (size_t) kv_size * sizeof(int32_t));
-    vk_clean = true;
+    gpu_lru_clean = true;
 }
 
-void llama_memory_hybrid_idx::qsa_gpu_kv_layer::invalidate_vk_cell_range(uint32_t start, uint32_t count) {
-    if (!vk_gpu_lru || !gpu_lru_state || !gpu_lru_state->buffer || count == 0 || start >= kv_size) {
+void llama_memory_hybrid_idx::qsa_gpu_kv_layer::invalidate_gpu_cell_range(uint32_t start, uint32_t count) {
+    if (!gpu_lru || !gpu_lru_state || !gpu_lru_state->buffer || count == 0 || start >= kv_size) {
         return;
     }
     const uint32_t clamped = std::min<uint32_t>(count, kv_size - start);
@@ -435,8 +454,8 @@ llama_memory_hybrid_idx::qsa_gpu_kv_layer * llama_memory_hybrid_idx::get_ram_kv_
 void llama_memory_hybrid_idx::invalidate_ram_kv_gpu_cache() {
     ++gpu_kv_gen;
     for (auto & layer : gpu_kv_layers) {
-        if (layer->vk_gpu_lru) {
-            layer->reset_vk_lru();
+        if (layer->gpu_lru) {
+            layer->reset_gpu_lru();
         }
     }
 }
@@ -447,11 +466,11 @@ void llama_memory_hybrid_idx::invalidate_ram_kv_gpu_cells(const llama_kv_cache::
     }
     const bool is_decode_1 = sinfo.n_stream() == 1 && sinfo.size() == 1;
     for (auto & layer : gpu_kv_layers) {
-        if (layer->vk_gpu_lru) {
-            layer->vk_clean = false;
+        if (layer->gpu_lru) {
+            layer->gpu_lru_clean = false;
         }
     }
-    // For zero-split Vulkan GPU-LRU on single-token decode, qsa_kv_cache_plan.comp invalidates k_idxs[0] directly on GPU
+    // For zero-split GPU-LRU on single-token decode, GGML_OP_QSA_KV_CACHE invalidates k_idxs[0] directly on GPU
     if (!is_decode_1) {
         for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
             const uint32_t n = sinfo.size();
@@ -463,8 +482,8 @@ void llama_memory_hybrid_idx::invalidate_ram_kv_gpu_cells(const llama_kv_cache::
                     ++run_len;
                 }
                 for (auto & layer : gpu_kv_layers) {
-                    if (layer->vk_gpu_lru) {
-                        layer->invalidate_vk_cell_range(run_start, run_len);
+                    if (layer->gpu_lru) {
+                        layer->invalidate_gpu_cell_range(run_start, run_len);
                     }
                 }
                 i += run_len;
@@ -475,7 +494,7 @@ void llama_memory_hybrid_idx::invalidate_ram_kv_gpu_cells(const llama_kv_cache::
         for (uint32_t i = 0; i < sinfo.size(); ++i) {
             const int32_t cell = (int32_t) sinfo.idxs[s][i];
             for (auto & layer : gpu_kv_layers) {
-                if (!layer->vk_gpu_lru && layer->synced_gen == gpu_kv_gen) {
+                if (!layer->gpu_lru && layer->synced_gen == gpu_kv_gen) {
                     layer->invalidate_cell(cell);
                 }
             }
@@ -831,9 +850,9 @@ llama_memory_hybrid_idx::~llama_memory_hybrid_idx() {
     uint64_t total_stage_us = 0;
     uint64_t total_dma_us   = 0;
     uint64_t total_regions  = 0;
-    bool any_vk_lru = false;
+    bool any_gpu_lru = false;
     for (const auto & layer : gpu_kv_layers) {
-        if (layer->vk_gpu_lru && layer->gpu_lru_state && layer->gpu_lru_state->buffer) {
+        if (layer->gpu_lru && layer->gpu_lru_state && layer->gpu_lru_state->buffer) {
             int32_t hdr[8] = { 0 };
             ggml_backend_tensor_get(layer->gpu_lru_state, hdr, 0, sizeof(hdr));
             const uint64_t l_steps  = (uint64_t) (uint32_t) hdr[4];
@@ -845,7 +864,7 @@ llama_memory_hybrid_idx::~llama_memory_hybrid_idx() {
             if (layer->k && layer->v) {
                 total_bytes += l_misses * (layer->k->nb[2] + layer->v->nb[2]);
             }
-            any_vk_lru = true;
+            any_gpu_lru = true;
         } else {
             total_steps    += layer->stat_steps;
             total_hits     += layer->stat_hits;
@@ -861,7 +880,7 @@ llama_memory_hybrid_idx::~llama_memory_hybrid_idx() {
     if (total_req > 0) {
         LLAMA_LOG_INFO("qsa_ram_kv_gpu_cache%s: steps = %" PRIu64 ", hits = %" PRIu64 ", misses = %" PRIu64
                        ", hit rate = %.2f%%, uploaded = %.2f MiB (avg %.1f misses/layer-step)\n",
-                       any_vk_lru ? " (gpu-zero-split)" : "",
+                       any_gpu_lru ? " (gpu-zero-split)" : "",
                        total_steps, total_hits, total_misses,
                        100.0 * (double) total_hits / (double) total_req,
                        (double) total_bytes / (1024.0 * 1024.0),

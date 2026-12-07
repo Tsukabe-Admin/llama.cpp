@@ -3,7 +3,7 @@
 #include <cstdint>
 
 // Zero-split deterministic GPU working-set cache planner for QSA host-RAM KV decode (n_tokens == 1).
-// Single block (256 threads) — matches qsa_kv_cache_plan.comp:
+// Single block (256 threads) - matches qsa_kv_cache_plan.comp:
 //   - Step 0: advance step counter and invalidate the newly written cell (k_idxs[0]) if cached
 //   - Step 1: 256-thread deterministic gather + exclusive prefix-sum compaction of active KV cells
 //   - Step 2: 256-thread parallel hit lookup + deterministic miss-list compaction

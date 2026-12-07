@@ -3,7 +3,7 @@
 #extension GL_KHR_memory_scope_semantics : enable
 
 // Zero-split deterministic GPU working-set cache planner for QSA host-RAM KV decode (n_tokens == 1).
-// Single workgroup (256 threads) — intentionally omits `coherent` on LruState so Turing/Ampere SM L1
+// Single workgroup (256 threads) - intentionally omits `coherent` on LruState so Turing/Ampere SM L1
 // caches serve slot_step / kv_to_slot lookups at L1 latency (cross-dispatch coherence is handled by
 // ggml_vk_sync_buffers between plan -> copy -> flash_attn).
 

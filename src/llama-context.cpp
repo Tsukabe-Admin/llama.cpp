@@ -3311,21 +3311,24 @@ llm_graph_cb llama_context::graph_get_cb() const {
         }
 
         // Pin sparse RAM-KV FlashAttention:
-        //   "auto" (or -2): pin prefill/non-LRU (`qsa_ram_fa`) to GPU 0 (PCIe x16), keep LRU decode (`qsa_ram_fa_lru`) on layer's local GPU
-        //   >= 0 (default 0): pin both prefill and decode to that GPU index
-        //   -1: never pin (use layer's local GPU for both)
+        //   "auto" (or -2, default): pin prefill/non-LRU (`qsa_ram_fa`) to GPU 0, keep LRU decode (`qsa_ram_fa_lru`) on each layer's local GPU
+        //   >= 0: pin both prefill and decode to that GPU index
+        //   -1: never pin (use each layer's local GPU for both)
         const bool is_qsa_ram_fa     = il != -1 && strcmp(name, "qsa_ram_fa") == 0;
         const bool is_qsa_ram_fa_lru = il != -1 && strcmp(name, "qsa_ram_fa_lru") == 0;
         if (is_qsa_ram_fa || is_qsa_ram_fa_lru) {
             static const int fa_gpu_mode = []() {
                 const char * env = std::getenv("LLAMA_QSA_RAM_KV_FA_GPU");
-                if (!env || env[0] == '\0') {
-                    return 0;
-                }
-                if (strcmp(env, "auto") == 0) {
+                if (!env || env[0] == '\0' || strcmp(env, "auto") == 0) {
                     return -2;
                 }
-                return std::atoi(env);
+                char * endp = nullptr;
+                const long parsed = std::strtol(env, &endp, 10);
+                if (endp != env && *endp == '\0' && parsed >= -2 && parsed <= 1024) {
+                    return (int) parsed;
+                }
+                LLAMA_LOG_WARN("graph_get_cb: invalid LLAMA_QSA_RAM_KV_FA_GPU='%s' (expected 'auto', -1, or GPU index >= 0); using 'auto'\n", env);
+                return -2;
             }();
             const int target_gpu = (fa_gpu_mode == -2) ? (is_qsa_ram_fa_lru ? -1 : 0) : fa_gpu_mode;
             if (target_gpu >= 0) {
