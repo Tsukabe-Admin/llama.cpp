@@ -1788,6 +1788,13 @@ llama_model_qwen4exp::graph::qsa_ram_plan llama_model_qwen4exp::graph::build_qsa
 
     const int64_t n_top_pool = std::min<int64_t>(n_pool, hparams.indexer_top_k / kpool);
     ggml_tensor * top_k = ggml_top_k(ctx0, score, n_top_pool); // [n_top_pool, n_tokens]
+    if (n_tokens == 1 && n_top_pool > 1 && n_pool <= (INT64_C(1) << 24)) {
+        // ggml_top_k order is unspecified; sort pool ids ascending so indirect attention reduction is deterministic
+        ggml_tensor * top_k_ord = ggml_argsort(ctx0, ggml_cast(ctx0, top_k, GGML_TYPE_F32), GGML_SORT_ORDER_ASC);
+        top_k = ggml_reshape_2d(ctx0,
+                ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, top_k, 1, n_top_pool, n_tokens), top_k_ord),
+                n_top_pool, n_tokens);
+    }
     cb(top_k, "indexer_top_k", il);
 
     ggml_tensor * top_score = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, score, 1, n_pool, n_tokens), top_k); // [1, n_top_pool, n_tokens]
