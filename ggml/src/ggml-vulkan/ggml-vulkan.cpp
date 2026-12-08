@@ -18701,6 +18701,16 @@ ggml_backend_buffer_t ggml_backend_vk_device_buffer_from_host_ptr(ggml_backend_d
     return ret;
 }
 
+// Keep ggml-vulkan-comm.cpp's small all-reduce buffers intact while skipping large generic host imports on AMD.
+static ggml_backend_buffer_t ggml_backend_vk_device_buffer_from_host_ptr_checked(ggml_backend_dev_t dev, void * ptr, size_t size, size_t max_tensor_size) {
+    ggml_backend_vk_device_context * ctx = (ggml_backend_vk_device_context *)dev->context;
+    auto device = ggml_vk_get_device(ctx->device);
+    if (!ggml_vk_host_buffer_import_usable(device->vendor_id)) {
+        return nullptr;
+    }
+    return ggml_backend_vk_device_buffer_from_host_ptr(dev, ptr, size, max_tensor_size);
+}
+
 static const struct ggml_backend_device_i ggml_backend_vk_device_i = {
     /* .get_name             = */ ggml_backend_vk_device_get_name,
     /* .get_description      = */ ggml_backend_vk_device_get_description,
@@ -18710,7 +18720,7 @@ static const struct ggml_backend_device_i ggml_backend_vk_device_i = {
     /* .init_backend         = */ ggml_backend_vk_device_init,
     /* .get_buffer_type      = */ ggml_backend_vk_device_get_buffer_type,
     /* .get_host_buffer_type = */ ggml_backend_vk_device_get_host_buffer_type,
-    /* .buffer_from_host_ptr = */ ggml_backend_vk_device_buffer_from_host_ptr,
+    /* .buffer_from_host_ptr = */ ggml_backend_vk_device_buffer_from_host_ptr_checked,
     /* .supports_op          = */ ggml_backend_vk_device_supports_op,
     /* .supports_buft        = */ ggml_backend_vk_device_supports_buft,
     /* .offload_op           = */ ggml_backend_vk_device_offload_op,
