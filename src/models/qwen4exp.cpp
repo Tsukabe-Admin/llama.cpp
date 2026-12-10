@@ -8,6 +8,7 @@
 #include <chrono>
 #include <cinttypes>
 #include <cstring>
+#include <utility>
 #include <vector>
 
 // bad metadata must be catchable: GGML_ASSERT aborts the whole process
@@ -1220,6 +1221,29 @@ static void qsa_ram_kv_plan_op(struct ggml_tensor * dst, int ith, int nth, void 
         }
         for (int64_t e = 0; e < n_extra; ++e) {
             out[j++] = insert_cell(tail_row[e]);
+        }
+    }
+
+    // Sort compacted KV cells ascending so FlashAttention reduction order does not depend on ggml_top_k output order
+    if (u_cnt > 1) {
+        thread_local std::vector<std::pair<int32_t, int32_t>> sorted_cells;
+        thread_local std::vector<int32_t> old_to_new;
+        sorted_cells.resize((size_t) u_cnt);
+        old_to_new.resize((size_t) u_cnt);
+        for (int32_t s = 0; s < u_cnt; ++s) {
+            sorted_cells[s] = { unique_cells[s], s };
+        }
+        std::sort(sorted_cells.begin(), sorted_cells.end());
+        for (int32_t ns = 0; ns < u_cnt; ++ns) {
+            unique_cells[ns] = sorted_cells[ns].first;
+            old_to_new[sorted_cells[ns].second] = ns;
+        }
+        const int64_t total_slots = n_tokens * n_sel;
+        for (int64_t idx = 0; idx < total_slots; ++idx) {
+            const int32_t os = token_slots[idx];
+            if (os >= 0) {
+                token_slots[idx] = old_to_new[os];
+            }
         }
     }
 
