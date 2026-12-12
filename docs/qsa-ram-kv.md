@@ -6,18 +6,33 @@ Supports **zero-split GPU-LRU decode** on both **CUDA** (`cudaHostRegisterMapped
 
 ## Why This Exists
 
-Qwen4's QSA (Query-Sparse Attention) layers use a tiny single-head pooled Lightning Indexer to select at most **~2,051 active tokens** per attention layer — even when the context window is 512K or 1M tokens. Yet stock `llama.cpp` allocates all 10 full-attention KV layers in GPU VRAM (`4.2–10.6 GiB` at 512K–1M), forcing auto-fit to spill MoE weights into system RAM and shrinking microbatches.
+Qwen4's QSA (Query-Sparse Attention) layers use a tiny single-head pooled Lightning Indexer to select at most **~2,051 active tokens** per attention layer — even when the context window is 512K or 1M tokens. Yet stock `llama.cpp` allocates all 10 full-attention KV layers in GPU VRAM (`4.1–10.6 GiB` at 512K–1M), forcing auto-fit to spill MoE weights into system RAM and shrinking microbatches.
 
 Keeping the full 10-layer QSA KV cache in host system RAM while keeping the indexer, Gated DeltaNet (GDN) recurrent state, Hadamard rotations, and a small working-set GPU LRU cache in VRAM frees **4–10 GiB of VRAM** for GPU-resident MoE weights while preserving near-native decode speed.
 
 > **When to use it vs. stock GPU KV:** At short contexts where the entire KV cache already fits in VRAM without spilling MoE weights (e.g., 64K on 22 GiB VRAM), keep `LLAMA_QSA_RAM_KV` off — stock GPU KV is faster in prefill (`1,692` vs. `1,008 tok/s` at 11K on CUDA, `-40%` because prefill still gathers unique rows on CPU) and slightly faster in decode (`69.2` vs. `68.3 tok/s`). RAM-KV wins decisively once the context window forces MoE weight spills (256K–1M+).
+
+### How Much VRAM It Frees
+
+RAM-KV frees the KV cache of the RAM-KV layers minus what it keeps on the GPU: the LRU working set (`LLAMA_QSA_RAM_KV_CACHE_SLOTS` rows per layer), the shared prefill staging buffer (`min(-c, LLAMA_QSA_RAM_KV_MAX_U)` rows) and the LRU state. On Qwen4-35B-A3B (10 QSA layers, 2 KV heads x 256) one cached token takes `832` bytes per layer with `-ctk q8_0 -ctv q4_0` (`1,088` with `q8_0/q8_0`, `2,048` with the default `f16/f16`):
+
+| `-c` | KV cache (`q8_0/q4_0`) | VRAM freed (`CACHE_SLOTS=8192`, default `MAX_U`) |
+|---:|---:|---:|
+| 8,192 | `65 MiB` | none (uses ~`8 MiB` more) |
+| 16,384 | `130 MiB` | ~`50 MiB` |
+| 65,536 | `520 MiB` | ~`400 MiB` |
+| 131,072 | `1,040 MiB` | ~`920 MiB` |
+| 524,288 | `4,160 MiB` | ~`4,020 MiB` |
+| 1,048,576 | `8,320 MiB` | ~`8,160 MiB` |
+
+In the `IQ3_XXS` GSQ-RCO quant used in the benchmarks below, one MoE layer holds `178-432 MiB` of expert weights, so below about 64K RAM-KV frees less than one MoE layer and mostly adds its prefill overhead. With `LLAMA_QSA_RAM_KV_CACHE_SLOTS >= -c` the LRU holds the whole KV cache, no VRAM is freed, and a warning is logged.
 
 ## Architecture Overview
 
 ```text
                         ┌──────────────────────────────────────────────────────┐
                         │   Host System RAM (4 KiB-aligned per layer)          │
-                        │   mem_attn K/V (e.g. 4.16 GiB @ 512K q8_0/q4_0)      │
+                        │   mem_attn K/V (e.g. 4.06 GiB @ 512K q8_0/q4_0)      │
                         │   0 MiB VRAM | cudaHostRegisterMapped / VK ext_host  │
                         └──────────┬─────────────────────────────┬─────────────┘
                                    │                             │
@@ -109,9 +124,9 @@ Invalid or out-of-range values log an explicit `LLAMA_LOG_WARN` and fall back to
 |---|---:|---|
 | `LLAMA_QSA_RAM_KV` | `0` | Set to `1` to enable sparse host-RAM KV offloading for QSA layers. |
 | `LLAMA_QSA_IDX_TYPE` | *(same as `-ctk`)* | Override QSA GPU indexer KV type independently of main KV (`q4_0` on CUDA, `iq4_nl` on Vulkan: -47.1% indexer VRAM). |
-| `LLAMA_QSA_RAM_KV_CACHE_SLOTS` | `0` | Persistent GPU working-set LRU slot count per RAM-KV layer (`0` or `2560..65536`; recommended: `8192`, ~`65 MiB` total VRAM across 10 layers for `q8_0/q4_0`). |
+| `LLAMA_QSA_RAM_KV_CACHE_SLOTS` | `0` | Persistent GPU working-set LRU slot count per RAM-KV layer (`0` or `2560..65536`; recommended: `8192`, ~`65 MiB` total VRAM across 10 layers for `q8_0/q4_0`). Keep it below `-c`: with `slots >= -c` the LRU holds the whole KV cache, RAM-KV frees no VRAM, and a warning is logged. |
 | `LLAMA_QSA_RAM_KV_FA_GPU` | `auto` | FlashAttention / LRU placement: `auto` (`-2`, prefill on GPU 0, decode LRU local to each layer's GPU), `>= 0` (pin both to GPU index), `-1` (local GPU for both). |
-| `LLAMA_QSA_RAM_KV_GPU_LRU` | `1` | `1` = zero-split GPU-LRU (CUDA `cudaHostRegisterMapped` or Vulkan `VK_EXT_external_memory_host`, auto-falls back if unsupported); `0` = CPU-managed GPU LRU fallback. |
+| `LLAMA_QSA_RAM_KV_GPU_LRU` | `1` | `1` = zero-split GPU-LRU (CUDA `cudaHostRegisterMapped` or Vulkan `VK_EXT_external_memory_host`; a layer falls back if the import is unsupported or fails, or on CUDA if `GGML_CUDA_NO_PINNED=1` is set); `0` = CPU-managed GPU LRU fallback. |
 | `LLAMA_QSA_RAM_KV_MAX_U` | `65536` | Max unique KV rows per prefill microbatch (`4096..262144`; `131072` keeps full `-ub 256` up to 128K filled context and drops cleanly to `ub=63` past 128K; ~`104 MiB` shared GPU-0 staging buffer for `q8_0/q4_0`). |
 | `LLAMA_QSA_RAM_KV_LAYERS` | `0` | Optional: place only the first `K` QSA layers in host RAM (`0` = all QSA layers; keeping all layers in RAM with indirect `kv_rows` outperformed partial GPU KV in benchmarks). |
 | `LLAMA_QSA_RAM_KV_PROFILE` | `0` | Set to `1` to log per-token CPU-LRU `lru` / `stage` / `dma` microsecond breakdown on exit. |
@@ -151,10 +166,10 @@ Hardware: Ryzen 7 9800X3D (32 GiB RAM), 2× RTX 2080 Ti (22 GiB total VRAM, `-fa
 
 ## Host RAM & Pinned Memory Footprint
 
-Measured on Linux (`/proc/<pid>/status` and `/proc/meminfo`) for `q8_0/q4_0` (`4.16 GiB` KV at 512K, `8.32 GiB` KV at 1M, `2.08 GiB` KV on Cyber-Frost-256K):
+Measured on Linux (`/proc/<pid>/status` and `/proc/meminfo`) for `q8_0/q4_0` (`4.06 GiB` KV at 512K, `8.13 GiB` KV at 1M, `2.03 GiB` KV on Cyber-Frost-256K):
 
 - **Anonymous resident RAM (`RssAnon`):** `llama_kv_cache` commits the full host KV buffer at startup on both GPU-LRU and CPU-LRU (~`5.43 GiB` `RssAnon` at 512K CUDA GPU-LRU vs. `5.41 GiB` CPU-LRU vs. `5.57 GiB` Vulkan GPU-LRU; `8.71 GiB` total `VmRSS` on Cyber-Frost-256K with 15 CPU MoE layers; `0.0 MiB` `VmSwap`).
-- **Non-swappable driver pinning:** With CUDA `cudaHostRegisterMapped`, `nvidia.ko` pins the host KV pages in the kernel driver (not shown in Linux's `mlock`-only `VmLck`/`VmPin` counters), so the host KV allocation (`4.16 GiB` at 512K, `8.32 GiB` at 1M) cannot be swapped out while the server is running. Plan system RAM accordingly (the mmap'd GGUF file cache in `RssFile` remains clean reclaimable page cache).
+- **Non-swappable driver pinning:** With CUDA `cudaHostRegisterMapped`, `nvidia.ko` pins the host KV pages in the kernel driver (not shown in Linux's `mlock`-only `VmLck`/`VmPin` counters), so the host KV allocation (`4.06 GiB` at 512K, `8.13 GiB` at 1M) cannot be swapped out while the server is running. Plan system RAM accordingly (the mmap'd GGUF file cache in `RssFile` remains clean reclaimable page cache).
 
 ## Verification
 
@@ -175,5 +190,6 @@ Measured on Linux (`/proc/<pid>/status` and `/proc/meminfo`) for `q8_0/q4_0` (`4
 
 - Single-slot / `n_seq_max=1` (`-np 1`) and `-fa on` required.
 - Zero-split GPU-LRU requires `cudaHostRegisterMapped` (CUDA, NVIDIA GPUs) or `VK_EXT_external_memory_host` (Vulkan, NVIDIA Linux / Intel). Backends without host-pointer import (including HIP/MUSA and AMD Linux Vulkan) automatically fall back to the CPU-managed GPU LRU.
+- WSL2: NVIDIA lists pinned system memory as limited under WSL2 ([CUDA on WSL User Guide, Known Limitations](https://docs.nvidia.com/cuda/wsl-user-guide/index.html#known-limitations-for-linux-cuda-applications)). The zero-split CUDA path registers the whole host KV buffer of each RAM-KV layer with `cudaHostRegister` (`52 MiB` per layer at 64K, `416 MiB` at 512K for `q8_0/q4_0`), so the registration can fail there. A layer whose registration fails logs a `cudaHostRegister failed` warning and uses the CPU-managed GPU LRU; run with `-lv 4` to see how many layers use the zero-split path (`gpu_lru=N/M` in the `QSA GPU KV buffers` line). Set `LLAMA_QSA_RAM_KV_GPU_LRU=0` to skip the registration. This path has not been tested on WSL2.
 - KV row byte stride must be a multiple of 16 bytes for 128-bit `uint4`/`uvec4` GPU-LRU copy (true for all standard Qwen4 head sizes and KV types; non-16-byte layouts automatically fall back to CPU-managed LRU).
 - GPU hit/miss stat counters in `lru_state[4..6]` are 32-bit integers and wrap after ~2M decode steps per layer (only affects the exit hit-rate log line).
