@@ -4204,7 +4204,7 @@ static ggml_backend_buffer_type_t ggml_backend_cuda_device_get_host_buffer_type(
 static ggml_backend_buffer_t ggml_backend_cuda_device_buffer_from_host_ptr(ggml_backend_dev_t dev, void * ptr, size_t size, size_t max_tensor_size) {
     GGML_UNUSED(max_tensor_size);
 #if !defined(GGML_USE_HIP) && !defined(GGML_USE_MUSA)
-    if (ptr == nullptr || size == 0) {
+    if (ptr == nullptr || size == 0 || ggml_cuda_pinned_memory_disabled()) {
         return nullptr;
     }
 
