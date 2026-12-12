@@ -321,6 +321,10 @@ llama_memory_hybrid_idx::llama_memory_hybrid_idx(
                                gpu_lru_enabled_layers, gpu_kv_layers.size());
             }
         }
+        if (!no_alloc && !gpu_kv_layers.empty() && this->ram_kv_cache_slots >= kv_size) {
+            LLAMA_LOG_WARN("%s: LLAMA_QSA_RAM_KV_CACHE_SLOTS=%u is not smaller than the KV cache size (%u cells); the GPU LRU cache holds the whole KV cache, so LLAMA_QSA_RAM_KV frees no VRAM\n",
+                           __func__, this->ram_kv_cache_slots, kv_size);
+        }
         if (!no_alloc && gpu_lru_enabled_layers > 0) {
             for (auto & layer : gpu_kv_layers) {
                 if (layer->gpu_lru) {
